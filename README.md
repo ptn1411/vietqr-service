@@ -3,32 +3,19 @@
 <p align="center">
   <a href="https://github.com/ptn1411/vietqr-service/releases"><img src="https://img.shields.io/github/v/release/ptn1411/vietqr-service?color=047857" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0284c7.svg" alt="License: MIT"></a>
-  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-1.75%2B-ea580c.svg" alt="Rust: 1.75+"></a>
+  <a href="https://www.rust-lang.org/"><img src="https://img.shields.io/badge/Rust-stable-ea580c.svg" alt="Rust stable"></a>
 </p>
 
-Dịch vụ độc lập hiệu năng cao viết bằng **Rust**, chuyên tạo mã QR thanh toán chuẩn **VietQR (NAPAS247)**, hỗ trợ **Halftone Art QR (chèn ảnh chân dung/logo vào hạt sub-pixel $3 \times 3$)**, **Precomputed JSON Preset siêu tốc** và tạo liên kết mở trực tiếp **33+ ứng dụng ngân hàng Việt Nam (Deeplink)**.
+Dịch vụ Rust tạo QR chuyển khoản VietQR từ ngân hàng, tài khoản, số tiền và nội dung. Web Studio, trang hướng dẫn thanh toán trên điện thoại và các API nằm trong cùng một binary. Không cần Node.js hay cơ sở dữ liệu để chạy.
 
-Hỗ trợ **tùy biến 2 dòng chữ chân trang**, **chèn ảnh logo tùy chỉnh ở giữa mã QR** hoặc **chế độ Không Logo (`badge=none`)**, các mẫu **SePay / PTN Standee Full Color**, **Halftone Art QR đa sắc**, xuất file PNG siêu nhẹ (~1.2–6 KB) và tích hợp sẵn **Web Studio** trực quan nhúng trực tiếp trong file binary duy nhất.
+**Tạo QR không đồng nghĩa đã nhận tiền.** Dịch vụ không tra cứu chủ tài khoản, không chuyển tiền và không xác nhận thanh toán. Cửa hàng phải đối soát bằng nguồn giao dịch riêng trước khi giao hàng.
 
----
+## Tính năng và lưu ý nâng cấp
 
-## 🆕 Có Gì Mới Trong Phiên Bản v0.2.0 (Release Notes)
-
-- **🎨 Module Halftone Sub-pixel QR độc lập (`src/core/halftone.rs` & `template=halftone`)**:
-  - Chia mỗi module QR thành lưới $3 \times 3$ sub-pixels: tâm $1 \times 1$ giữ nguyên bit dữ liệu chuẩn EMVCo VietQR (`EcLevel::H`), $8$ hạt xung quanh hiển thị điểm ảnh nghệ thuật.
-  - Bảo vệ tuyệt đối $100\%$ 3 góc định vị Finder Patterns ($8 \times 8$), Dark Module và Alignment Patterns ($5 \times 5$) với **Zero Heap Allocation** trên vòng lặp vẽ.
-  - Hỗ trợ 4 thuật toán phân tán hạt (`DitherMethod`): **Floyd-Steinberg** (serpentine), **Atkinson**, **Bayer $4 \times 4$**, và **Threshold**, kèm chỉnh `contrast` & `brightness`.
-- **🌈 Bộ Cấu Hình Màu Halftone (`HalftoneColorMode`)**:
-  - `colormode=custom`: Tùy chọn màu hạt QR (`fg`) và màu nền giấy (`bg`) kèm bộ giới hạn độ chói tự động (`clamp_dark_rgb`) đảm bảo camera ngân hàng quét nhạy 100%.
-  - `colormode=bank`: Tự động lấy màu thương hiệu của ngân hàng thụ hưởng (TPBank Tím, VCB Lục, TCB Đỏ, MB/ACB Xanh Navy...).
-  - `colormode=photo`: Giữ nguyên sắc độ màu RGB của bức ảnh gốc trên từng hạt sub-pixel tối.
-- **⚡ Bộ Nhớ Mẫu Halftone JSON Biên Dịch Sẵn (`Precomputed JSON Preset`) & Phân Quyền Admin**:
-  - `POST /api/halftone/preset`: Biên dịch ảnh nền một lần thành gói JSON siêu nhẹ (`~2–4 KB`, nén Zlib bitpack) kèm mã `preset_id` lưu trên RAM server $\rightarrow$ các lần gọi sau chỉ cần gọi `GET /img?template=halftone&preset=<preset_id>` (`< 0.6 ms`, nhanh gấp 30 lần, không cần upload lại ảnh).
-  - `POST /api/admin/login` & `POST /api/halftone/import`: Bảo vệ tính năng nạp file JSON mẫu lên server bằng xác thực tài khoản **Admin** (`ADMIN_USER` / `ADMIN_PASSWORD`).
-- **🧼 Chế Độ QR Thuần Không Logo (`badge=none` / `CenterLogo::None`)**:
-  - Cho phép tắt hoàn toàn logo/huy hiệu ở tâm trên mọi mẫu QR, giảm dung lượng ảnh `qronly` xuống chỉ còn **`~1.16 KB`** (`1,191 bytes`).
-- **⚖️ Tuân Thủ Pháp Lý & Quyền Riêng Tư (`VN Law Check`)**:
-  - Loại bỏ hoàn toàn các tài sản nhãn hiệu tĩnh của bên thứ ba, bổ sung tuyên bố miễn trừ nhãn hiệu và cam kết Zero Data Storage theo Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 & Nghị định 356/2025/NĐ-CP.
+- Tạo ảnh PNG với logo, chân trang, mẫu standee hoặc mã vuông. QR Halftone chia mỗi ô thành lưới 3 × 3, hỗ trợ Floyd-Steinberg, Atkinson, Bayer và Threshold, màu tùy chọn, màu ngân hàng hoặc ảnh gốc.
+- Phân biệt **ngân hàng nhận tiền** (mã ngân hàng/BIN) với **ứng dụng của người chuyển** (`GET /api/banks`). Link có thể mở ứng dụng; khả năng điền sẵn phụ thuộc thiết bị và ứng dụng.
+- **Thay đổi so với v0.2.0:** phải truyền người nhận hợp lệ. Máy chủ không điền tài khoản mẫu khi thiếu dữ liệu. Mặc định chỉ lắng nghe cục bộ; không có tài khoản quản trị mặc định. Xuất JSON không đăng ký preset trên máy chủ.
+- Các hướng dẫn dưới đây áp dụng cho mã hiện tại. Nếu dùng bản tải sẵn, xem README đi kèm đúng phiên bản.
 
 ---
 
@@ -40,53 +27,85 @@ Không cần cài đặt Rust hay Node.js! Tải file nhị phân biên dịch s
 | :--- | :--- | :--- | :--- |
 | **Windows** | x86_64 / amd64 | `vietqr-service-*-windows-amd64.zip` | Chạy trực tiếp trên Windows 10/11, Windows Server |
 | **Linux (glibc)** | x86_64 / amd64 | `vietqr-service-*-linux-amd64.tar.gz` | Ubuntu, Debian, CentOS, AlmaLinux, Fedora |
-| **Linux (Static)** | x86_64 / amd64 | `vietqr-service-*-linux-musl-amd64.tar.gz` | Độc lập 100%, chạy trên Alpine Linux & Docker scratch |
+| **Linux (Static)** | x86_64 / amd64 | `vietqr-service-*-linux-musl-amd64.tar.gz` | Bản build cho mục tiêu x86_64-unknown-linux-musl |
 
 ### 1. Trên Windows
 1. Tải file `.zip` từ mục [Releases](https://github.com/ptn1411/vietqr-service/releases).
 2. Giải nén và nhấp đúp file `vietqr-service.exe` (hoặc chạy trong PowerShell: `.\vietqr-service.exe`).
-3. Mở trình duyệt truy cập: `http://localhost:8090`.
+3. Mở trình duyệt truy cập: `http://127.0.0.1:8090`.
 
-### 2. Trên Linux VPS / Server
+### 2. Trên Linux x86_64
+
+Chọn tag **đã phát hành** trên GitHub, đặt biến `TAG` trong Bash (gồm cả chữ `v`), rồi chạy trong thư mục trống. Dùng `linux-musl-amd64` thay `linux-amd64` nếu cần bản musl.
+
 ```bash
-# Tải và giải nén (thay thế URL phiên bản mới nhất)
-wget https://github.com/ptn1411/vietqr-service/releases/latest/download/vietqr-service-linux-amd64.tar.gz
-tar -xzf vietqr-service-linux-amd64.tar.gz
-cd vietqr-service-*
-
-# Phân quyền và khởi chạy
-chmod +x vietqr-service
-./vietqr-service
+(
+  set -eu
+  : "${TAG:?Hãy đặt TAG theo phiên bản trên GitHub Releases}"
+  pkg="vietqr-service-${TAG}-linux-amd64"
+  base="https://github.com/ptn1411/vietqr-service/releases/download/${TAG}"
+  curl -fLO "$base/$pkg.tar.gz"
+  curl -fLO "$base/SHA256SUMS.txt"
+  awk -v file="$pkg.tar.gz" '$2==file { print }' SHA256SUMS.txt | sha256sum -c -
+  tar -xzf "$pkg.tar.gz"
+  "./$pkg/vietqr-service"
+)
 ```
 
-> **Đổi cổng dịch vụ**: Thiết lập biến môi trường `PORT`:
-> ```bash
-> PORT=8088 ./vietqr-service
-> ```
+### 3. Cấu hình máy chủ
 
-### 3. Cài Đặt Làm Dịch Vụ Nền (systemd Service trên Linux)
-Tạo file cấu hình dịch vụ `/etc/systemd/system/vietqr.service`:
+| Biến | Mặc định | Cách dùng |
+| :--- | :--- | :--- |
+| `BIND_ADDR` | `127.0.0.1` | Địa chỉ IP v4/v6, không gồm cổng. Chỉ đặt IP LAN cụ thể khi cần truy cập nội bộ. |
+| `PORT` | `8090` | Cổng HTTP. |
+| `CORS_ORIGIN` | Không bật CORS | Khi frontend khác nguồn, chỉ cho phép một origin chính xác, ví dụ `https://studio.example.com` (không có dấu `/` cuối). |
+| `ADMIN_USER`, `ADMIN_PASSWORD` | Không có | Phải cấu hình cả tên đăng nhập và mật khẩu riêng tối thiểu 12 byte để bật đăng nhập quản trị. |
+
+Mở `http://127.0.0.1:8090/` trên cùng máy. Kiểm tra tiến trình bằng `GET /healthz` và khả năng nhận yêu cầu bằng `GET /readyz`. Các đường dẫn này không xác minh được ngân hàng hoặc khả năng quét ảnh. Nhấn Ctrl+C hoặc gửi SIGTERM trên Linux để dừng sau khi xử lý yêu cầu đang chạy.
+
+CORS chỉ giới hạn quyền đọc phản hồi trong trình duyệt, **không** thay thế xác thực hay tường lửa. Giữ cổng HTTP sau reverse proxy HTTPS, giới hạn mạng truy cập quản trị và đặt giới hạn tốc độ ở proxy. Không lưu query string, nội dung đơn hay header xác thực vào log. Không công khai một địa chỉ loopback cho khách; dùng tên miền HTTPS của proxy cho liên kết chia sẻ.
+
+### 4. Chạy bằng systemd trên Linux
+
+Từ thư mục đã giải nén, cài binary do root sở hữu. Ví dụ dưới đây dùng tài khoản không đăng nhập `vietqr` (chỉ tạo nếu chưa có):
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin vietqr
+sudo install -o root -g root -m 0755 vietqr-service /usr/local/bin/vietqr-service
+```
+
+Tạo `/etc/systemd/system/vietqr.service`:
+
 ```ini
 [Unit]
-Description=VietQR High-Performance Service
+Description=VietQR Service
 After=network.target
 
 [Service]
 Type=simple
-User=root
-WorkingDirectory=/opt/vietqr-service
-ExecStart=/opt/vietqr-service/vietqr-service
-Restart=always
-RestartSec=3
+User=vietqr
+ExecStart=/usr/local/bin/vietqr-service
+Environment=BIND_ADDR=127.0.0.1
 Environment=PORT=8090
+EnvironmentFile=-/etc/vietqr-service.env
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
 ```
-Kích hoạt và khởi động:
+
+Chỉ khi cần nạp mẫu, tạo `/etc/vietqr-service.env` thuộc root, quyền `0600`. Điền từng dòng `ADMIN_USER=...` và `ADMIN_PASSWORD=...` bằng giá trị riêng, không lưu vào Git. Khởi động lại dịch vụ sau khi thay đổi cấu hình.
+
 ```bash
-systemctl daemon-reload
-systemctl enable --now vietqr
+sudo systemctl daemon-reload
+sudo systemctl enable --now vietqr
+curl -fsS http://127.0.0.1:8090/readyz
 ```
 
 ---
@@ -94,12 +113,12 @@ systemctl enable --now vietqr
 ## 🌟 Tính Năng Nổi Bật
 
 1. **Chuẩn VietQR EMVCo / NAPAS247**:
-   - Hỗ trợ đầy đủ mã định danh 65+ ngân hàng và tổ chức tài chính Việt Nam (Vietcombank, TPBank, MB, Techcombank, BIDV, Agribank, ACB, VPBank, Timo, CAKE...).
+   - Có danh mục mã và BIN của hơn 65 ngân hàng và tổ chức tài chính Việt Nam (Vietcombank, TPBank, MB, Techcombank, BIDV, Agribank, ACB, VPBank, Timo, CAKE...).
    - Khử dấu tiếng Việt, chuẩn hóa thông tin người thụ hưởng, giới hạn độ dài an toàn theo chuẩn EMVCo Tag 59 và Tag 62.
    - Tính toán mã kiểm tra CRC16-CCITT (False/0xFFFF) tức thì.
 
 2. **Mẫu Standee & SePay Chuẩn Đồ Họa Cao Cấp**:
-   - Tích hợp endpoint `/img` tương thích 100% với tham số chuẩn của SePay: `bank`, `acc`, `template`, `amount`, `des`, `name`.
+   - Tích hợp endpoint `/img` hỗ trợ các tham số kiểu SePay: `bank`, `acc`, `template`, `amount`, `des`, `name`.
    - Hỗ trợ các mẫu template phong phú:
      - `template=ptn`: Mẫu thương hiệu SePay Full Color với logo PTN emblem cao cấp, dải logo Napas 24/7, TPBank & VietQR sắc nét.
      - `template=sepay`: Mẫu chuẩn phong cách cổng thanh toán SePay.
@@ -110,50 +129,43 @@ systemctl enable --now vietqr
 3. **Chèn Logo Tùy Chỉnh Ở Tâm (Center Logo)**:
    - **Huy hiệu Ngân hàng Tự động**: Tự nhận diện ngân hàng thụ hưởng và vẽ huy hiệu mang màu sắc nhận diện thương hiệu chính xác.
    - **Chữ tùy biến**: Huy hiệu mang nội dung ngắn (VD: `SEPAY`, `VIP`, `NAM`, `PAY`).
-   - **Tải ảnh logo lên**: Hỗ trợ upload ảnh logo tùy biến (PNG, JPG, WebP), tự động co dãn tỉ lệ và đệm viền bo tròn trắng an toàn trong ngân sách sửa lỗi Level H (30%) mà camera các app ngân hàng quét mượt 100%.
+   - **Tải ảnh logo lên**: Hỗ trợ upload ảnh logo tùy biến (PNG, JPG, WebP), tự động co giãn và đệm viền. Luôn kiểm tra khả năng quét sau khi đổi logo, màu hoặc kích thước.
 
 4. **Bộ Mã Hóa PNG Siêu Nhẹ (~4-6 KB)**:
    - Sử dụng bảng màu Indexed-Color Palette (`color_type = 3`, 16 màu, `PLTE` chunk 48 byte).
    - Bộ lọc quét dòng PNG Up Filter (`filter_type = 2`) triệt tiêu dung lượng các khối module liên tiếp.
-   - Nén Zlib Level 9 (`Compression::best()`), nhẹ hơn 80% so với ảnh xuất từ canvas thông thường.
+   - Nén Zlib Level 9 (`Compression::best()`), dung lượng tùy thuộc nội dung và mẫu.
    - Chế độ Truecolor RGB tối ưu khi chèn ảnh logo nhiều màu (~8-12 KB).
 
-5. **Deeplink Engine 33+ App Ngân Hàng**:
-   - Hỗ trợ Android `intent://` và iOS URL Scheme cho 33+ app ngân hàng phổ biến nhất Việt Nam.
-   - Tự động điều hướng và fallback thông minh về trang thanh toán web tương tác.
+5. **Deeplink Engine 33 App Ngân Hàng**:
+   - Hỗ trợ Android `intent://` và iOS URL Scheme cho 33 app ngân hàng phổ biến nhất Việt Nam.
+   - Có trang thanh toán dự phòng; không bảo đảm mở hoặc tự điền mọi ứng dụng.
 
 6. **Web Studio Hiện Đại (Giao diện Sáng Sang Trọng)**:
    - Giao diện Web Studio nhúng trực tiếp vào binary, không cần cài đặt Node.js hay phụ thuộc static files bên ngoài.
-   - Thiết kế chuẩn Light Theme SaaS (WCAG AA compliant) tối giản, hiện đại.
+   - Thiết kế nền sáng tối giản, hiện đại.
    - Xem trước realtime (debounce 200ms), tải ảnh PNG, sao chép payload EMVCo và copy link thanh toán nhanh chóng.
 
 ---
 
-## 🛠️ Biên Dịch Từ Mã Nguồn (Developer)
+## 🛠️ Biên dịch từ mã nguồn
 
-### Yêu Cầu
-- [Rust](https://www.rust-lang.org/) phiên bản 1.75 trở lên.
+Dùng Rust stable và `Cargo.lock` của dự án. Riêng thư viện `image` 0.25.10 yêu cầu Rust từ 1.88; đây không phải cam kết về phiên bản Rust tối thiểu của toàn bộ dự án.
 
-### Khởi Chạy
 ```bash
 git clone https://github.com/ptn1411/vietqr-service.git
 cd vietqr-service
-cargo run --release
+cargo run --locked --release
 ```
 
-Server sẽ tự động khởi động tại cổng `8090` (hoặc cổng cấu hình qua biến môi trường `PORT`):
-```
-🚀 VietQR Service & Web Studio listening on http://0.0.0.0:8090
-```
-
-Mở trình duyệt truy cập: `http://localhost:8090` để vào giao diện **VietQR Studio**.
+Web Studio: `http://127.0.0.1:8090/`.
 
 ---
 
 ## 📡 RESTful API Documentation
 
 ### 1. `GET /img` (SePay Compatible Endpoint)
-Tạo ảnh QR tương thích hoàn toàn với chuẩn gọi ảnh của SePay.
+Dùng thông tin người nhận hợp lệ. Thiếu người nhận, ngân hàng không hỗ trợ, hoặc số tiền âm/sai định dạng sẽ bị từ chối. Chỉ bỏ qua số tiền hoặc truyền `0` nếu muốn QR để người chuyển tự nhập.
 
 **Query Parameters:**
 | Tham số | Kiểu | Mô tả |
@@ -165,14 +177,14 @@ Tạo ảnh QR tương thích hoàn toàn với chuẩn gọi ảnh của SePay.
 | `dither` | string | *(Riêng `halftone`)* Thuật toán hạt: `floyd` (mặc định), `atkinson`, `bayer`, `threshold` |
 | `colormode` | string | *(Riêng `halftone`)* Chế độ màu: `custom`, `bank` (theo màu ngân hàng), `photo` (đa sắc theo ảnh) |
 | `fg` / `bg` | string | *(Riêng `halftone`)* Mã màu Hex cho hạt QR và nền giấy (VD: `fg=4c1d95&bg=faf5ff`) |
-| `preset` | string | *(Riêng `halftone`)* Mã `preset_id` đã biên dịch sẵn (VD: `ht_8f4a2c91b03e`) để render siêu tốc |
-| `amount` | integer | Số tiền (VNĐ). Nếu bỏ trống hoặc = 0, khách tự nhập khi quét |
+| `preset` | string | *(Riêng `halftone`)* Mã `preset_id` từ API nạp mẫu |
+| `amount` | integer | Số tiền (VNĐ). Nếu bỏ qua tham số hoặc = 0, khách tự nhập khi quét |
 | `des` | string | Nội dung chuyển khoản (tự chuẩn hóa an toàn) |
 | `name` | string | Tên chủ tài khoản |
 
-**Ví dụ:**
+**Ví dụ chỉ để thử render, không chuyển tiền:**
 ```bash
-curl "http://localhost:8090/img?bank=TPB&acc=69238686888&template=ptn&amount=500000&des=DONATE&name=PHAM%20THANH%20NAM" -o qr_ptn.png
+curl "http://127.0.0.1:8090/img?bank=TPB&acc=0000000000&template=ptn&amount=50000&des=DEMO01&name=DEMO" -o qr_ptn.png
 ```
 
 ---
@@ -183,15 +195,15 @@ Tạo và xuất ảnh mã QR dạng PNG với khả năng tùy biến 2 dòng c
 **Query Parameters:**
 | Tham số | Kiểu | Mặc định | Mô tả |
 | :--- | :--- | :--- | :--- |
-| `bank` | string | `TPB` | Mã ngân hàng (VD: `TPB`, `VCB`, `MB`, `TCB`, `BIDV`...) |
-| `acc` | string | `69238686888` | Số tài khoản thụ hưởng |
+| `bank` | string | Bắt buộc | Mã ngân hàng (VD: `TPB`, `VCB`, `MB`, `TCB`, `BIDV`...) |
+| `acc` | string | Bắt buộc | Số tài khoản thụ hưởng |
 | `amount` | integer | `0` | Số tiền (VNĐ). Nếu = 0, khách tự nhập khi quét |
 | `memo` | string | rỗng | Nội dung chuyển khoản (tự khử dấu và ký tự lạ) |
 | `name` | string | rỗng | Tên chủ tài khoản (tự chuyển in hoa không dấu) |
 | `footer1` | string | rỗng | Dòng chữ chân trang 1 |
 | `footer2` | string | rỗng | Dòng chữ chân trang 2 |
 | `badge` | string | rỗng | Chữ huy hiệu tâm (nếu muốn ghi đè logo ngân hàng) |
-| `scale` | integer | `8` | Tỉ lệ module pixel (từ 4 đến 16) |
+| `scale` | integer | `8` | API nhận 1–16. Khi vẽ, QR đơn giới hạn 4–16 px/module, canvas 6–14; halftone dùng tỉ lệ riêng. |
 | `square` | boolean | `false` | `true` để xuất hình vuông 1:1 không có footer |
 
 ---
@@ -202,32 +214,37 @@ Tạo mã QR hỗ trợ **upload logo tùy chỉnh** (PNG, JPG, WebP) đặt và
 ---
 
 ### 4. `GET /api/pay`
-Trả về dữ liệu JSON gồm chuỗi EMVCo payload, URL ảnh QR và Deeplink mở app tương ứng.
 
----
+Trả về JSON gồm chuỗi EMVCo, đường dẫn ảnh và link mở Web Hub nếu có mã ứng dụng phù hợp. Dùng cặp `bank` và `acc`, hoặc `ba=<tài khoản>@<ngân hàng>`. Các tham số `am`, `tn`, `bn` tương ứng với số tiền, nội dung, tên người nhận. Không ghép nhiều bộ thông tin người nhận khác nhau.
 
 ### 5. `GET /qr/pay`
-Trang thanh toán tương tác dành cho thiết bị di động (Mobile Web Hub):
-- Tự động mở app ngân hàng người mua đã chọn nếu mở trên smartphone.
-- Hiển thị nút "Lưu ảnh vào Album" để quét QR qua gallery ảnh (chuẩn nhận diện tự điền 100% mọi ngân hàng).
-- Sao chép nhanh số tài khoản, số tiền và nội dung chuyển khoản chỉ với một chạm.
+
+Trang cho người mua xem thông tin thụ hưởng, sao chép chi tiết chuyển khoản, lưu ảnh QR hoặc mở ứng dụng ngân hàng. Khả năng mở và tự điền phải được kiểm tra trên từng thiết bị. Không diễn giải việc bấm nút hay mở ứng dụng là đã thanh toán.
+
+### 6. Preset và phiên quản trị
+
+- **Xuất**: `POST /api/halftone/preset` (multipart) nhận ảnh `halftone_img` cùng tùy chọn `dither`, `contrast`, `brightness`, `colormode`, `fg`, `bg`. JSON trả về **không tự lưu trên máy chủ**. Có thể render trực tiếp bằng trường `preset_json` của `POST /img` mà không cần lưu.
+- **Đăng nhập**: `POST /api/admin/login`, JSON gồm `username` và `password`. Nếu chưa cấu hình thông tin quản trị hợp lệ, đăng nhập bị tắt. Token có hạn 15 phút. Không đặt token trong URL. Dùng `POST /api/admin/logout` với cùng token để đăng xuất.
+- **Nạp mẫu**: gửi JSON tới `POST /api/halftone/import` với header `Authorization: Bearer <token>`. Dùng `preset_id` **trả về từ lần nạp** cho `GET /img?bank=TPB&acc=0000000000&template=halftone&preset=<preset_id>`. ID mẫu cũ có thể thay đổi khi nâng phiên bản.
+- **Vòng đời**: mẫu chỉ ở RAM của từng tiến trình; không có lưu trữ bền hoặc đồng bộ nhiều máy. Tối đa 256 mẫu và 24 MiB dữ liệu lưới. Khi mất mẫu, nạp lại từ JSON gốc. Không dùng chung máy chủ mẫu cho các bên cần tách biệt dữ liệu.
+- **Giới hạn**: toàn bộ yêu cầu tải lên tối đa 2 MiB. Ảnh Halftone tối đa 4096 px mỗi cạnh và 4.194.304 pixel tổng cộng.
 
 ---
 
-### 6. `POST /api/halftone/preset` & `POST /api/halftone/import` (Halftone JSON Preset & Admin Auth)
-- **`POST /api/halftone/preset`** *(Multipart Form Data)*: Nhận file ảnh `halftone_img` cùng các tham số `dither`, `contrast`, `brightness`, `colormode`, `fg`, `bg` $\rightarrow$ trả về gói JSON mẫu đã nén bitpack (`HalftonePresetJson`, `~3 KB`) và đăng ký `preset_id` trên RAM.
-- **`POST /api/admin/login`**: Xác thực tài khoản Admin (`ADMIN_USER` mặc định `admin`, `ADMIN_PASSWORD` mặc định `ptn1411@admin`), trả về Bearer token.
-- **`POST /api/halftone/import`** *(Yêu cầu Header `Authorization: Bearer <admin_token>`)*: Nạp file JSON mẫu lên bộ nhớ đệm của server để sử dụng qua `GET /img?template=halftone&preset=<preset_id>`.
+## 🧪 Kiểm thử
 
----
-
-## 🧪 Kiểm Thử (Unit & Integration Tests)
-
-Chạy bộ kiểm thử toàn diện:
 ```bash
-cargo test
+cargo check --locked --all-targets
+cargo test --locked
 ```
-Toàn bộ **37 bài test** kiểm tra TLV, CRC16, 65+ BIN, khử dấu tiếng Việt, nén PNG, chế độ `badge=none`, Halftone 4 chế độ Dither & 3 chế độ màu, Precomputed JSON Preset, phân quyền Admin (`401 Unauthorized` / `200 OK`), Deeplink 33+ ngân hàng, số tiền lớn và toàn bộ API endpoint.
+
+CI chạy kiểm thử trên Windows và Linux. Workflow đóng gói kiểm tra phiên bản trong `Cargo.toml` khớp tag đã tồn tại, chạy test trên hai nền tảng trước bước xuất bản và dùng Rust 1.92.0 cho bản phát hành. Không coi việc kiểm tra header PNG hoặc mở được URL là bằng chứng ứng dụng ngân hàng nhận đúng giao dịch. Trước khi dùng cho đơn hàng thật, hãy quét thử từng mẫu trên các thiết bị đích và kiểm tra ngân hàng, số tài khoản, số tiền cùng nội dung chuyển khoản.
+
+Benchmark không chạy mặc định. Lệnh dưới đây đo xử lý nội bộ trong tiến trình, **không** đo thông lượng HTTP qua mạng, độ trễ thiết bị hay khả năng xử lý đồng thời của hệ thống triển khai.
+
+```bash
+cargo test --release --locked --test test_benchmark -- --ignored --nocapture
+```
 
 ---
 
@@ -251,7 +268,7 @@ Mã nguồn phần mềm được phát hành theo giấy phép **MIT License**.
    - Dự án là một tiện ích công nghệ mã nguồn mở độc lập, **KHÔNG PHẢI** là dịch vụ chính thức, không đại diện và không có mối quan hệ liên kết hay ủy quyền tài chính với NAPAS, SePay hay Ngân hàng Nhà nước Việt Nam.
 
 3. **Bảo Vệ Dữ Liệu Cá Nhân (Privacy by Design)**:
-   - Dịch vụ tuân thủ nghiêm ngặt **Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15** và **Nghị định 356/2025/NĐ-CP**: Toàn bộ quá trình tạo chuỗi EMVCo và render ảnh mã QR được xử lý **100% trong bộ nhớ tạm (In-Memory)**. Hệ thống không sử dụng cơ sở dữ liệu, không ghi nhật ký thông tin nhạy cảm ra ổ đĩa (Zero Disk Logging), và không theo dõi hành vi người dùng (Zero Cookies & Tracking Scripts).
+   - Ứng dụng xử lý mã QR trong bộ nhớ. URL có thể chứa thông tin người nhận, số tiền và nội dung giao dịch. Trình duyệt, hạ tầng mạng và reverse proxy có thể lưu những dữ liệu này; cấu hình logging riêng và tránh chia sẻ liên kết ngoài phạm vi cần thiết.
 
 ---
 Nếu dự án giúp ích cho công việc nghiên cứu hoặc phòng thủ của bạn, bạn có thể ủng hộ để duy trì tài liệu, test và các workflow mới. Mọi khoản đóng góp đều hoàn toàn tự nguyện.

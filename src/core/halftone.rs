@@ -1,25 +1,27 @@
-use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{Cursor, Write};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
-use anyhow::{Context, Result, bail};
-use flate2::Compression;
-use flate2::read::ZlibDecoder;
+use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
+use anyhow::{bail, Context, Result};
 use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, Pixel, Rgba, RgbaImage};
+use image::{
+    DynamicImage, GenericImageView, ImageDecoder, ImageReader, Limits, Pixel, Rgba, RgbaImage,
+};
 use qrcode::{Color, EcLevel, QrCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-use crate::core::canvas::{BRANDING_FONT_BYTES, CenterLogo, PTN_LOGO_BYTES, QrRenderOptions};
+use crate::core::canvas::{CenterLogo, QrRenderOptions, BRANDING_FONT_BYTES, PTN_LOGO_BYTES};
 use crate::core::emvco::{
     bank_display_name, format_bank_account_spaced, format_vnd_amount, qr_center_badge_brand_color,
     sanitize_vietqr_memo, sanitize_vietqr_name, strip_vietnamese_accents,
 };
 use crate::core::png_encoder::encode_rgb_png;
 
-/// Sub-pixel subdivision per QR module (3x3 sub-pixels, center 1x1 preserves QR data bit).
+/// A solid central cross preserves each data module; the corners carry artwork.
 const SUB: usize = 3;
 
 /// Canonical sub-pixel grid width for exported Halftone JSON presets (45 modules * 3 = 135).
@@ -27,6 +29,13 @@ pub const CANONICAL_PRESET_GRID_W: usize = 135;
 
 /// Maximum number of precomputed presets kept in the in-memory cache.
 const MAX_CACHED_PRESETS: usize = 256;
+const MAX_GRID_BYTES: usize = 24 * 1024 * 1024;
+const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SOURCE_EDGE: u32 = 4096;
+const MAX_SOURCE_PIXELS: u64 = 4 * 1024 * 1024;
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RENDER_PIXELS: usize = 12_000_000;
+const PRESET_VERSION: u8 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DitherMethod {
@@ -88,6 +97,9 @@ impl HalftoneColorMode {
 /// Parses a `#RRGGBB`, `RRGGBB`, or `#RGB` hex color string into `(r, g, b)`.
 pub fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
     let clean = s.trim().trim_start_matches('#');
+    if !clean.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
     if clean.len() == 6 {
         let r = u8::from_str_radix(&clean[0..2], 16).ok()?;
         let g = u8::from_str_radix(&clean[2..4], 16).ok()?;
@@ -109,7 +121,7 @@ pub fn format_hex_rgb(rgb: (u8, u8, u8)) -> String {
 }
 
 /// Clamps a foreground RGB color so its perceptual luminance stays dark enough (`Y <= 120`)
-/// for 100% reliable banking camera QR decoding while preserving hue and saturation.
+/// to improve contrast against a light background while preserving hue and saturation.
 #[inline]
 pub fn clamp_dark_rgb(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
     let (r, g, b) = (rgb.0 as f32, rgb.1 as f32, rgb.2 as f32);
@@ -154,8 +166,7 @@ impl Default for HalftoneParams {
 // Precomputed Halftone JSON Preset & In-Memory Registry
 // ---------------------------------------------------------------------------
 
-/// Serializable JSON preset containing the pre-dithered sub-pixel matrix (~2-4 KB)
-/// so clients can render Halftone QRs in < 0.6ms without re-uploading or decoding raw images.
+/// Portable pre-dithered grid. Exporting it does not populate the process-local cache.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HalftonePresetJson {
     pub preset_id: String,
@@ -184,33 +195,50 @@ pub struct CompiledHalftonePreset {
     pub rgb_grid: Option<Vec<(u8, u8, u8)>>,
 }
 
-static PRESET_STORE: OnceLock<RwLock<HashMap<String, Arc<CompiledHalftonePreset>>>> =
-    OnceLock::new();
-
-fn preset_store() -> &'static RwLock<HashMap<String, Arc<CompiledHalftonePreset>>> {
-    PRESET_STORE.get_or_init(|| RwLock::new(HashMap::new()))
+// Only an explicit import mutates this process-local FIFO. Re-importing identical
+// content shares its allocation without evicting other artwork or moving the key.
+#[derive(Default)]
+struct PresetStore {
+    entries: HashMap<String, Arc<CompiledHalftonePreset>>,
+    order: VecDeque<String>,
+    grid_bytes: usize,
 }
 
-pub fn store_compiled_preset(preset: CompiledHalftonePreset) -> Arc<CompiledHalftonePreset> {
-    let id = preset.preset_id.clone();
-    let arc = Arc::new(preset);
-    if let Ok(mut map) = preset_store().write() {
-        if map.len() >= MAX_CACHED_PRESETS && !map.contains_key(&id) {
-            if let Some(first_key) = map.keys().next().cloned() {
-                map.remove(&first_key);
+impl CompiledHalftonePreset {
+    fn grid_bytes(&self) -> usize {
+        self.dark_grid.len() + self.rgb_grid.as_deref().map_or(0, std::mem::size_of_val)
+    }
+}
+
+impl PresetStore {
+    fn register(&mut self, preset: Arc<CompiledHalftonePreset>) -> Arc<CompiledHalftonePreset> {
+        let id = &preset.preset_id;
+        if let Some(existing) = self.entries.get(id) {
+            return Arc::clone(existing);
+        }
+        let bytes = preset.grid_bytes();
+        while self.entries.len() >= MAX_CACHED_PRESETS || self.grid_bytes + bytes > MAX_GRID_BYTES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&oldest) {
+                self.grid_bytes -= old.grid_bytes();
             }
         }
-        map.insert(id, Arc::clone(&arc));
+        self.order.push_back(id.clone());
+        self.entries.insert(id.clone(), Arc::clone(&preset));
+        self.grid_bytes += bytes;
+        preset
     }
-    arc
+}
+
+fn preset_store() -> &'static RwLock<PresetStore> {
+    static PRESETS: OnceLock<RwLock<PresetStore>> = OnceLock::new();
+    PRESETS.get_or_init(|| RwLock::new(PresetStore::default()))
 }
 
 pub fn get_compiled_preset(preset_id: &str) -> Option<Arc<CompiledHalftonePreset>> {
-    let clean = preset_id.trim();
-    preset_store()
-        .read()
-        .ok()
-        .and_then(|map| map.get(clean).cloned())
+    preset_store().read().ok()?.entries.get(preset_id).cloned()
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
@@ -224,7 +252,7 @@ fn encode_hex(bytes: &[u8]) -> String {
 }
 
 fn decode_hex(s: &str) -> Result<Vec<u8>> {
-    let clean = s.trim();
+    let clean = s;
     if clean.len() % 2 != 0 {
         bail!("Invalid hex length");
     }
@@ -249,20 +277,34 @@ fn compress_to_hex(raw: &[u8]) -> Result<String> {
     Ok(format!("z:{}", encode_hex(&compressed)))
 }
 
-fn decompress_from_hex(s: &str) -> Result<Vec<u8>> {
-    if let Some(rest) = s.strip_prefix("z:") {
-        let compressed = decode_hex(rest)?;
-        let mut decoder = ZlibDecoder::new(&compressed[..]);
-        let mut out = Vec::new();
-        decoder.read_to_end(&mut out)?;
-        Ok(out)
-    } else {
-        decode_hex(s)
+// The validated grid, never the zlib stream, sets the output budget.
+// One extra byte distinguishes too much output from an exactly filled grid.
+fn unpack_exact(s: &str, expected: usize) -> Result<Vec<u8>> {
+    let Some(hex) = s.strip_prefix("z:") else {
+        if s.len() != expected * 2 {
+            bail!("Incorrect preset buffer length");
+        }
+        return decode_hex(s);
+    };
+    if hex.len() > 2 * (expected + expected / 8 + 64) {
+        bail!("Compressed preset buffer too large");
     }
+    let compressed = decode_hex(hex)?;
+    let mut out = vec![0u8; expected + 1];
+    let mut decoder = Decompress::new(true);
+    let status = decoder.decompress(&compressed, &mut out, FlushDecompress::Finish)?;
+    if status != Status::StreamEnd
+        || decoder.total_in() != compressed.len() as u64
+        || decoder.total_out() != expected as u64
+    {
+        bail!("Preset stream does not match the declared grid");
+    }
+    out.truncate(expected);
+    Ok(out)
 }
 
 fn pack_bits(bits: &[bool]) -> Vec<u8> {
-    let mut packed = vec![0u8; (bits.len() + 7) / 8];
+    let mut packed = vec![0u8; bits.len().div_ceil(8)];
     for (i, &b) in bits.iter().enumerate() {
         if b {
             packed[i >> 3] |= 1 << (i & 7);
@@ -304,45 +346,65 @@ fn compute_fnv1a_preset_id(packed_bits: &[u8], params: &HalftoneParams) -> Strin
     format!("ht_{:012x}", hash & 0xffffffffffff)
 }
 
-/// Builds a `HalftonePresetJson` from raw image bytes (or default artwork) and registers it in RAM.
-pub fn create_and_register_preset(
+// Stable across platform width, compression settings and JSON field order.
+// Include RGB as well as bits: two photos can have the same dithered mask.
+fn content_id(
+    grid_w: usize,
+    packed_bits: &[u8],
+    rgb: Option<&[u8]>,
+    params: HalftoneParams,
+) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"vietqr:halftone:v2");
+    hash.update((grid_w as u32).to_be_bytes());
+    hash.update(params.dither.as_str().as_bytes());
+    hash.update([0]);
+    hash.update(params.color_mode.as_str().as_bytes());
+    hash.update([0]);
+    hash.update(params.contrast.to_be_bytes());
+    hash.update(params.brightness.to_be_bytes());
+    let (r, g, b) = params.fg_color;
+    hash.update([r, g, b]);
+    let (r, g, b) = params.bg_color;
+    hash.update([r, g, b]);
+    hash.update(packed_bits);
+    if let Some(raw) = rgb {
+        hash.update(raw);
+    }
+    format!("ht_{}", encode_hex(&hash.finalize()))
+}
+
+fn check_tone(params: HalftoneParams) -> Result<()> {
+    if !(0.2..=3.0).contains(&params.contrast) || !(-0.8..=0.8).contains(&params.brightness) {
+        bail!("Invalid halftone contrast or brightness");
+    }
+    Ok(())
+}
+
+/// Export only. Public requests never implicitly register a shared preset.
+pub fn create_preset_json(
     img_bytes: Option<&[u8]>,
     params: HalftoneParams,
     include_rgb: bool,
 ) -> Result<HalftonePresetJson> {
+    check_tone(params)?;
     let grid_w = CANONICAL_PRESET_GRID_W;
     let rgba = match img_bytes {
-        Some(bytes) if !bytes.is_empty() => {
-            let dyn_img = image::load_from_memory(bytes)
-                .context("Không thể giải mã file ảnh để tạo Preset Halftone")?;
-            prepare_square_rgba(&dyn_img, grid_w)
-        }
-        _ => get_or_build_default_rgba(grid_w),
+        Some(bytes) => prepare_square_rgba(&decode_artwork(bytes)?, grid_w),
+        None => get_or_build_default_rgba(grid_w),
     };
-
-    let dark_grid = dither_rgba_to_grid(&rgba, grid_w, params);
-    let packed_bits = pack_bits(&dark_grid);
-    let bits_pack = compress_to_hex(&packed_bits)?;
-
-    let need_rgb = include_rgb || params.color_mode == HalftoneColorMode::PhotoRgb;
-    let (rgb_grid, rgb_pack) = if need_rgb {
+    let packed_bits = pack_bits(&dither_rgba_to_grid(&rgba, grid_w, params));
+    let raw_rgb = (include_rgb || params.color_mode == HalftoneColorMode::PhotoRgb).then(|| {
         let grid = extract_photo_rgb_from_rgba(&rgba, grid_w);
-        let mut raw_rgb = Vec::with_capacity(grid.len() * 3);
-        for &(r, g, b) in &grid {
-            raw_rgb.push(r);
-            raw_rgb.push(g);
-            raw_rgb.push(b);
+        let mut raw = Vec::with_capacity(grid.len() * 3);
+        for (r, g, b) in grid {
+            raw.extend_from_slice(&[r, g, b]);
         }
-        let encoded = compress_to_hex(&raw_rgb)?;
-        (Some(grid), Some(encoded))
-    } else {
-        (None, None)
-    };
-
-    let preset_id = compute_fnv1a_preset_id(&packed_bits, &params);
-    let json_preset = HalftonePresetJson {
-        preset_id: preset_id.clone(),
-        version: 1,
+        raw
+    });
+    Ok(HalftonePresetJson {
+        preset_id: content_id(grid_w, &packed_bits, raw_rgb.as_deref(), params),
+        version: PRESET_VERSION,
         grid_w,
         dither: params.dither.as_str().to_string(),
         contrast: params.contrast,
@@ -350,143 +412,116 @@ pub fn create_and_register_preset(
         colormode: params.color_mode.as_str().to_string(),
         fg: format_hex_rgb(params.fg_color),
         bg: format_hex_rgb(params.bg_color),
-        bits_pack,
-        rgb_pack,
-    };
-
-    store_compiled_preset(CompiledHalftonePreset {
-        preset_id,
-        grid_w,
-        params,
-        dark_grid,
-        rgb_grid,
-    });
-
-    Ok(json_preset)
+        bits_pack: compress_to_hex(&packed_bits)?,
+        rgb_pack: raw_rgb.as_deref().map(compress_to_hex).transpose()?,
+    })
 }
 
-/// Compiles a `HalftonePresetJson` into `CompiledHalftonePreset` and registers it in RAM.
-pub fn compile_and_register_preset_json(
-    json: &HalftonePresetJson,
-) -> Result<Arc<CompiledHalftonePreset>> {
-    if json.grid_w < 21 || json.grid_w > 600 {
-        bail!("Invalid preset grid_w: {}", json.grid_w);
+/// Legacy convenience API for callers that explicitly request registration.
+/// HTTP exports must use create_preset_json instead.
+pub fn create_and_register_preset(
+    img_bytes: Option<&[u8]>,
+    params: HalftoneParams,
+    include_rgb: bool,
+) -> Result<HalftonePresetJson> {
+    let json = create_preset_json(img_bytes, params, include_rgb)?;
+    compile_and_register_preset_json(&json)?;
+    Ok(json)
+}
+
+/// Validate and compile an inline preset without writing to shared storage.
+pub fn compile_preset_json(json: &HalftonePresetJson) -> Result<Arc<CompiledHalftonePreset>> {
+    if !matches!(json.version, 1 | PRESET_VERSION) || !(21..=600).contains(&json.grid_w) {
+        bail!("Unsupported preset version or grid size");
     }
-    let total = json.grid_w * json.grid_w;
-    let packed_bits = decompress_from_hex(&json.bits_pack)?;
-    let dark_grid = unpack_bits(&packed_bits, total);
-
-    let rgb_grid = if let Some(ref rgb_str) = json.rgb_pack {
-        let raw_rgb = decompress_from_hex(rgb_str)?;
-        if raw_rgb.len() >= total * 3 {
-            let mut vec_rgb = Vec::with_capacity(total);
-            for chunk in raw_rgb.chunks_exact(3).take(total) {
-                vec_rgb.push(clamp_dark_rgb((chunk[0], chunk[1], chunk[2])));
-            }
-            Some(vec_rgb)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
+    if json.preset_id.len() > 67 || json.dither.len() > 16 || json.colormode.len() > 16 {
+        bail!("Invalid preset metadata");
+    }
     let params = HalftoneParams {
         dither: DitherMethod::from_str_opt(Some(&json.dither)),
-        contrast: json.contrast.clamp(0.2, 3.0),
-        brightness: json.brightness.clamp(-0.8, 0.8),
+        contrast: json.contrast,
+        brightness: json.brightness,
         color_mode: HalftoneColorMode::from_str_opt(Some(&json.colormode)),
-        fg_color: parse_hex_rgb(&json.fg).unwrap_or((15, 23, 42)),
-        bg_color: parse_hex_rgb(&json.bg).unwrap_or((255, 255, 255)),
+        fg_color: parse_hex_rgb(&json.fg).context("Invalid preset foreground")?,
+        bg_color: parse_hex_rgb(&json.bg).context("Invalid preset background")?,
     };
-
-    let preset_id = if json.preset_id.trim().is_empty() {
-        compute_fnv1a_preset_id(&packed_bits, &params)
+    check_tone(params)?;
+    if json.dither != params.dither.as_str() || json.colormode != params.color_mode.as_str() {
+        bail!("Unsupported preset dither or color mode");
+    }
+    if params.color_mode == HalftoneColorMode::PhotoRgb && json.rgb_pack.is_none() {
+        bail!("Missing photo color grid");
+    }
+    let total = json.grid_w * json.grid_w;
+    let bits = unpack_exact(&json.bits_pack, total.div_ceil(8))?;
+    let rgb = json
+        .rgb_pack
+        .as_deref()
+        .map(|s| unpack_exact(s, total * 3))
+        .transpose()?;
+    let preset_id = content_id(json.grid_w, &bits, rgb.as_deref(), params);
+    // Validate legacy exports, then rekey them too. A caller-provided name
+    // is never a write key, even for version 1 (which omitted RGB from its hash).
+    let valid = if json.version == 1 {
+        json.preset_id == compute_fnv1a_preset_id(&bits, &params)
     } else {
-        json.preset_id.trim().to_string()
+        json.preset_id == preset_id
     };
-
-    Ok(store_compiled_preset(CompiledHalftonePreset {
+    if !valid {
+        bail!("Preset ID does not match preset content");
+    }
+    let rgb_grid = rgb.map(|raw| {
+        raw.chunks_exact(3)
+            .map(|chunk| clamp_dark_rgb((chunk[0], chunk[1], chunk[2])))
+            .collect()
+    });
+    Ok(Arc::new(CompiledHalftonePreset {
         preset_id,
         grid_w: json.grid_w,
         params,
-        dark_grid,
+        dark_grid: unpack_bits(&bits, total),
         rgb_grid,
     }))
 }
 
-// ---------------------------------------------------------------------------
-// Optimized Stack-Based Alignment & Function Pattern Protection
-// ---------------------------------------------------------------------------
-
-/// Stack-allocated alignment pattern center coordinates `(coords, len)` for QR version `v` (1..=40).
-/// Zero heap allocations!
-#[inline]
-fn alignment_pattern_centers_stack(version: usize) -> ([usize; 7], usize) {
-    let mut coords = [0usize; 7];
-    if version < 2 {
-        return (coords, 0);
-    }
-    let count = (version / 7 + 2).min(7);
-    let size = version * 4 + 17;
-    let first = 6usize;
-    let last = size - 7;
-    coords[0] = first;
-    if count == 2 {
-        coords[1] = last;
-        return (coords, 2);
-    }
-    let span = last - first;
-    let step = ((span as f32 / (count as f32 - 1.0)).ceil() as usize + 1) & !1;
-    for i in 1..(count - 1) {
-        coords[i] = last - (count - 1 - i) * step;
-    }
-    coords[count - 1] = last;
-    (coords, count)
+/// Import is the only server operation that writes to the ephemeral cache.
+pub fn compile_and_register_preset_json(
+    json: &HalftonePresetJson,
+) -> Result<Arc<CompiledHalftonePreset>> {
+    let compiled = compile_preset_json(json)?;
+    let mut store = preset_store()
+        .write()
+        .map_err(|_| anyhow::anyhow!("Preset cache unavailable"))?;
+    Ok(store.register(compiled))
 }
 
-#[inline]
-fn is_protected_with_centers(
-    x: usize,
-    y: usize,
-    size: usize,
-    centers: &[usize],
-) -> bool {
-    // 1. Three 8x8 Finder Pattern + Separator zones
-    if (x < 8 && y < 8) || (x + 8 >= size && y < 8) || (x < 8 && y + 8 >= size) {
-        return true;
-    }
+// ---------------------------------------------------------------------------
+// QR Function Pattern Protection
+// ---------------------------------------------------------------------------
 
-    // 2. Dark module
-    if x == 8 && y + 8 == size {
-        return true;
-    }
-
-    // 3. 5x5 Alignment Patterns (skip if overlapping finder corners)
-    for &cy in centers {
-        for &cx in centers {
-            if (cx < 8 && cy < 8) || (cx + 8 >= size && cy < 8) || (cx < 8 && cy + 8 >= size) {
-                continue;
-            }
-            if x >= cx.saturating_sub(2)
-                && x <= cx + 2
-                && y >= cy.saturating_sub(2)
-                && y <= cy + 2
-            {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-/// Public helper for checking if module `(x, y)` is protected.
+/// Keep all QR function modules solid, including timing, format, alignment
+/// and (from version 7) both copies of the version information.
 #[inline]
 pub fn is_protected_qr_module(x: usize, y: usize, size: usize) -> bool {
-    let version = (size.saturating_sub(17)) / 4;
-    let (centers, count) = alignment_pattern_centers_stack(version);
-    is_protected_with_centers(x, y, size, &centers[..count])
+    if !(21..=177).contains(&size) || size % 4 != 1 || x >= size || y >= size {
+        return true;
+    }
+    let version = ((size - 17) / 4) as i16;
+    (version >= 7 && ((x >= size - 11 && y < 6) || (y >= size - 11 && x < 6)))
+        || qrcode::canvas::is_functional(
+            qrcode::Version::Normal(version),
+            size as i16,
+            x as i16,
+            y as i16,
+        )
+}
+
+/// Overlay artwork at 25% opacity. The QR bit always supplies the majority
+/// of the contrast, even when an entire region of the image is white/black.
+#[inline]
+fn tint(qr: (u8, u8, u8), art: (u8, u8, u8)) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8| ((3 * u16::from(a) + u16::from(b)) / 4) as u8;
+    (mix(qr.0, art.0), mix(qr.1, art.1), mix(qr.2, art.2))
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +529,41 @@ pub fn is_protected_qr_module(x: usize, y: usize, size: usize) -> bool {
 // ---------------------------------------------------------------------------
 
 static DEFAULT_CANONICAL_RGBA: OnceLock<RgbaImage> = OnceLock::new();
+
+fn artwork_decoder(bytes: &[u8]) -> Result<impl ImageDecoder + '_> {
+    if bytes.is_empty() || bytes.len() > MAX_SOURCE_BYTES {
+        bail!("Empty artwork or file exceeds 2 MiB");
+    }
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_EDGE);
+    limits.max_image_height = Some(MAX_SOURCE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader
+        .into_decoder()
+        .context("Invalid or unsupported artwork")?;
+    let (width, height) = decoder.dimensions();
+    let pixels = u64::from(width) * u64::from(height);
+    if pixels == 0 || pixels > MAX_SOURCE_PIXELS {
+        bail!("Artwork dimensions outside the supported range");
+    }
+    // Account for the output buffer separately: max_alloc is advisory to
+    // codecs, whereas both max edge length and the pixel count are strict.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    Ok(decoder)
+}
+
+/// Check artwork headers and bounds before allocating an output image.
+pub fn validate_artwork(bytes: &[u8]) -> Result<()> {
+    artwork_decoder(bytes).map(drop)
+}
+
+/// Shared bounded decoder for user-supplied artwork and logos.
+pub fn decode_artwork(bytes: &[u8]) -> Result<DynamicImage> {
+    DynamicImage::from_decoder(artwork_decoder(bytes)?).context("Invalid artwork")
+}
 
 fn build_default_rgba(target_px: u32) -> RgbaImage {
     let mut img = RgbaImage::new(target_px, target_px);
@@ -538,8 +608,8 @@ fn build_default_rgba(target_px: u32) -> RgbaImage {
 }
 
 fn get_or_build_default_rgba(grid_w: usize) -> RgbaImage {
-    let base = DEFAULT_CANONICAL_RGBA
-        .get_or_init(|| build_default_rgba(CANONICAL_PRESET_GRID_W as u32));
+    let base =
+        DEFAULT_CANONICAL_RGBA.get_or_init(|| build_default_rgba(CANONICAL_PRESET_GRID_W as u32));
     if grid_w == CANONICAL_PRESET_GRID_W {
         base.clone()
     } else {
@@ -598,12 +668,8 @@ fn dither_rgba_to_grid(rgba: &RgbaImage, grid_w: usize, params: HalftoneParams) 
             }
         }
         DitherMethod::Bayer4x4 => {
-            const BAYER: [[u8; 4]; 4] = [
-                [0, 8, 2, 10],
-                [12, 4, 14, 6],
-                [3, 11, 1, 9],
-                [15, 7, 13, 5],
-            ];
+            const BAYER: [[u8; 4]; 4] =
+                [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
             for y in 0..grid_w {
                 for x in 0..grid_w {
                     let threshold = (BAYER[y & 3][x & 3] as f32 + 0.5) / 16.0;
@@ -774,9 +840,7 @@ pub fn render_halftone_vietqr(opts: &QrRenderOptions, ht: HalftoneParams) -> Res
 
     // Single-pass prepare_square_rgba or cached default artwork
     let rgba = match opts.logo {
-        CenterLogo::ImageLogo(bytes) if !bytes.is_empty() => image::load_from_memory(bytes)
-            .map(|img| prepare_square_rgba(&img, sub_w))
-            .unwrap_or_else(|_| get_or_build_default_rgba(sub_w)),
+        CenterLogo::ImageLogo(bytes) => prepare_square_rgba(&decode_artwork(bytes)?, sub_w),
         _ => get_or_build_default_rgba(sub_w),
     };
 
@@ -810,44 +874,50 @@ fn render_halftone_matrix(
     photo_rgb_grid: Option<&[(u8, u8, u8)]>,
     src_grid_w: usize,
 ) -> Result<Vec<u8>> {
+    check_tone(ht)?;
+    if !(21..=600).contains(&src_grid_w)
+        || dither_grid.len() != src_grid_w * src_grid_w
+        || photo_rgb_grid.is_some_and(|rgb| rgb.len() != dither_grid.len())
+    {
+        bail!("Inconsistent halftone matrix dimensions");
+    }
     let base_fg = match ht.color_mode {
-        HalftoneColorMode::BankBrand => {
-            clamp_dark_rgb(qr_center_badge_brand_color(opts.bank_code))
-        }
+        HalftoneColorMode::BankBrand => clamp_dark_rgb(qr_center_badge_brand_color(opts.bank_code)),
         HalftoneColorMode::Custom | HalftoneColorMode::PhotoRgb => clamp_dark_rgb(ht.fg_color),
     };
-    let (bg_r, bg_g, bg_b) = ht.bg_color;
+    // Keep even custom backgrounds light, and use RGB only for photo mode.
+    let (r, g, b) = ht.bg_color;
+    let bg = (r.max(224), g.max(224), b.max(224));
+    let photo_rgb_grid = photo_rgb_grid.filter(|_| ht.color_mode == HalftoneColorMode::PhotoRgb);
 
     let sub_px = (opts.scale / 2).clamp(3, 6);
     let mod_px = SUB * sub_px;
-    let quiet_mods = 3usize;
+    let quiet_mods = 4usize;
     let qr_area_px = (n + quiet_mods * 2) * mod_px;
 
     let footer_h = if opts.show_info { 132usize } else { 0usize };
     let canvas_w = qr_area_px;
     let canvas_h = qr_area_px + footer_h;
 
-    let mut rgb_pixels = vec![255u8; canvas_w * canvas_h * 3];
-    if (bg_r, bg_g, bg_b) != (255, 255, 255) {
+    let pixel_count = canvas_w
+        .checked_mul(canvas_h)
+        .filter(|&n| n <= MAX_RENDER_PIXELS)
+        .context("Halftone output exceeds the render budget")?;
+    let mut rgb_pixels = vec![255u8; pixel_count * 3];
+    if bg != (255, 255, 255) {
         for chunk in rgb_pixels.chunks_exact_mut(3) {
-            chunk[0] = bg_r;
-            chunk[1] = bg_g;
-            chunk[2] = bg_b;
+            chunk.copy_from_slice(&[bg.0, bg.1, bg.2]);
         }
     }
     let qr_ox = quiet_mods * mod_px;
     let qr_oy = quiet_mods * mod_px;
 
-    // Precompute alignment pattern centers ONCE on the stack (zero heap allocations in the loop!)
-    let version = (n.saturating_sub(17)) / 4;
-    let (centers_arr, centers_len) = alignment_pattern_centers_stack(version);
-    let centers = &centers_arr[..centers_len];
     let exact_grid = src_grid_w == sub_w;
 
     for my in 0..n {
         for mx in 0..n {
             let qr_dark = qr[(mx, my)] == Color::Dark;
-            let protected = is_protected_with_centers(mx, my, n, centers);
+            let protected = is_protected_qr_module(mx, my, n);
 
             for sy in 0..SUB {
                 let gy = my * SUB + sy;
@@ -865,21 +935,20 @@ fn render_halftone_matrix(
                     };
                     let src_idx = src_y * src_grid_w + src_x;
 
-                    let is_dark = if protected || (sx == 1 && sy == 1) {
-                        qr_dark
+                    let fg = if protected {
+                        base_fg
                     } else {
-                        dither_grid.get(src_idx).copied().unwrap_or(false)
+                        photo_rgb_grid.map_or(base_fg, |grid| grid[src_idx])
                     };
-
-                    if is_dark {
-                        let (dr, dg, db) = if protected {
-                            base_fg
-                        } else if let Some(rgb_grid) = photo_rgb_grid {
-                            rgb_grid.get(src_idx).copied().unwrap_or(base_fg)
-                        } else {
-                            base_fg
-                        };
-
+                    let qr_color = if qr_dark { fg } else { bg };
+                    let color = if protected || sx == 1 || sy == 1 {
+                        qr_color
+                    } else {
+                        let art_color = if dither_grid[src_idx] { fg } else { bg };
+                        tint(qr_color, art_color)
+                    };
+                    if color != bg {
+                        let (dr, dg, db) = color;
                         let start_px = qr_ox + mx * mod_px + sx * sub_px;
                         let start_py = qr_oy + my * mod_px + sy * sub_px;
                         for dy in 0..sub_px {
@@ -898,7 +967,7 @@ fn render_halftone_matrix(
     }
 
     if opts.show_info {
-        let sep_y = qr_area_px.saturating_sub(6);
+        let sep_y = qr_area_px;
         let pad_x = quiet_mods * mod_px;
         for x in pad_x..(canvas_w.saturating_sub(pad_x)) {
             let idx = (sep_y * canvas_w + x) * 3;
@@ -911,13 +980,8 @@ fn render_halftone_matrix(
             let name_str = opts
                 .account_name
                 .map(sanitize_vietqr_name)
-                .unwrap_or_else(|| {
-                    if opts.account == "69238686888" {
-                        "PHAM THANH NAM".to_string()
-                    } else {
-                        "CHU TAI KHOAN".to_string()
-                    }
-                });
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "CHU TAI KHOAN".to_string());
             let acc_formatted = format_bank_account_spaced(opts.account, opts.full_acc);
             let bank_short = opts.bank_code.trim().to_ascii_uppercase();
             let bank_full = strip_vietnamese_accents(bank_display_name(opts.bank_code));
@@ -973,5 +1037,84 @@ fn render_halftone_matrix(
         }
     }
 
-    Ok(encode_rgb_png(&rgb_pixels, canvas_w as u32, canvas_h as u32))
+    Ok(encode_rgb_png(
+        &rgb_pixels,
+        canvas_w as u32,
+        canvas_h as u32,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_and_inline_compile_are_local_until_explicit_import() {
+        let params = HalftoneParams {
+            fg_color: (48, 12, 50),
+            ..Default::default()
+        };
+        validate_artwork(PTN_LOGO_BYTES).unwrap();
+        let exported = create_preset_json(Some(PTN_LOGO_BYTES), params, true).unwrap();
+        let serialized = serde_json::to_vec(&exported).unwrap();
+        let json: HalftonePresetJson = serde_json::from_slice(&serialized).unwrap();
+        let inline = compile_preset_json(&json).unwrap();
+        assert_eq!(inline.preset_id, json.preset_id);
+        assert!(get_compiled_preset(&json.preset_id).is_none());
+
+        let first = compile_and_register_preset_json(&json).unwrap();
+        let again = compile_and_register_preset_json(&json).unwrap();
+        assert!(Arc::ptr_eq(&first, &again));
+        assert!(Arc::ptr_eq(
+            &first,
+            &get_compiled_preset(&json.preset_id).unwrap()
+        ));
+    }
+
+    #[test]
+    fn legacy_raw_grid_and_compressed_export_share_new_content_id() {
+        let params = HalftoneParams::default();
+        let mut legacy = create_preset_json(None, params, false).unwrap();
+        let current_id = legacy.preset_id.clone();
+        let bits = unpack_exact(&legacy.bits_pack, legacy.grid_w.pow(2).div_ceil(8)).unwrap();
+        legacy.version = 1;
+        legacy.bits_pack = encode_hex(&bits);
+        legacy.preset_id = compute_fnv1a_preset_id(&bits, &params);
+        assert_eq!(compile_preset_json(&legacy).unwrap().preset_id, current_id);
+    }
+
+    #[test]
+    fn photo_color_is_part_of_content_address() {
+        let params = HalftoneParams {
+            color_mode: HalftoneColorMode::PhotoRgb,
+            ..Default::default()
+        };
+        let bits = pack_bits(&[true; 21 * 21]);
+        let a = content_id(21, &bits, Some(&[30; 21 * 21 * 3]), params);
+        let b = content_id(21, &bits, Some(&[60; 21 * 21 * 3]), params);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn repeated_import_does_not_reorder_or_grow_fifo() {
+        let mut store = PresetStore::default();
+        let sample = |i: usize| {
+            Arc::new(CompiledHalftonePreset {
+                preset_id: format!("sample{i}"),
+                grid_w: 21,
+                params: HalftoneParams::default(),
+                dark_grid: vec![false; 21 * 21],
+                rgb_grid: None,
+            })
+        };
+        let first = store.register(sample(0));
+        for id in 1..MAX_CACHED_PRESETS {
+            store.register(sample(id));
+        }
+        assert!(Arc::ptr_eq(&first, &store.register(sample(0))));
+        store.register(sample(MAX_CACHED_PRESETS));
+        assert!(!store.entries.contains_key(&first.preset_id));
+        assert_eq!(store.entries.len(), MAX_CACHED_PRESETS);
+        assert_eq!(store.grid_bytes, 21 * 21 * MAX_CACHED_PRESETS);
+    }
 }

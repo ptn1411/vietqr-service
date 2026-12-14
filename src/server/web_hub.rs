@@ -1,11 +1,8 @@
 use urlencoding::encode;
 
-use crate::core::deeplink::{
-    BANK_APP_DEEPLINKS, build_android_intent_uri,
-};
+use crate::core::deeplink::{build_android_intent_uri, selectable_bank_app_deeplinks};
 use crate::core::emvco::{
-    normalize_bank_code_for_qr, sanitize_vietqr_account, sanitize_vietqr_memo,
-    sanitize_vietqr_name,
+    normalize_bank_code_for_qr, sanitize_vietqr_account, sanitize_vietqr_memo, sanitize_vietqr_name,
 };
 use crate::ui::PAY_HUB_HTML;
 
@@ -78,25 +75,17 @@ pub fn render_interactive_bank_pay_hub_html(
     }
 
     let mut bank_buttons_html = String::with_capacity(4096);
-    for spec in &BANK_APP_DEEPLINKS {
-        if spec.app_id == "vib" || spec.app_id == "acb-biz" {
-            continue;
-        }
+    let apps = selectable_bank_app_deeplinks();
+    for spec in &apps {
         let ios_scheme = spec.ios_scheme.unwrap_or("");
         let fallback_url = format!("{self_return_base}#qr-card");
         let android_intent = build_android_intent_uri(spec, &fallback_url);
-        let badge_tag = if spec.autofill {
-            r#"<span class="tag-auto">Tự điền</span>"#
-        } else {
-            ""
-        };
         let self_app_url = format!("{self_return_base}&app={app}", app = spec.app_id);
         bank_buttons_html.push_str(&format!(
-            r#"<button type="button" class="bank-btn" data-app="{app_id}" data-name="{app_name}" data-ios="{ios}" data-android="{android}" data-autofill="{autofill}" data-link="{link}">
+            r#"<button type="button" class="bank-btn" data-app="{app_id}" data-name="{app_name}" data-ios="{ios}" data-android="{android}" data-link="{link}">
   <span class="bank-code">{code}</span>
   <span class="bank-meta">
     <span class="bank-title">{app_name}</span>
-    {badge_tag}
   </span>
 </button>"#,
             app_id = spec.app_id,
@@ -104,9 +93,7 @@ pub fn render_interactive_bank_pay_hub_html(
             app_name = escape_html_text(spec.app_name),
             ios = escape_html_text(ios_scheme),
             android = escape_html_text(&android_intent),
-            autofill = if spec.autofill { "1" } else { "0" },
             link = escape_html_text(&self_app_url),
-            badge_tag = badge_tag,
         ));
     }
 
@@ -125,22 +112,26 @@ pub fn render_interactive_bank_pay_hub_html(
     };
     let memo_row = if !clean_memo.is_empty() {
         format!(
-            r#"<div class="info-row"><span class="info-lbl">Nội dung CK</span><span class="info-val mono">{memo} <button type="button" class="copy-pill" data-copy="{memo}">Sao chép</button></span></div>"#,
+            r#"<div class="info-row"><span class="info-lbl">Nội dung CK</span><span class="info-val mono">{memo} <button type="button" class="copy-pill" id="copy-memo" data-copy="{memo}">Sao chép</button></span></div>"#,
             memo = escape_html_text(&clean_memo)
         )
     } else {
         String::new()
     };
 
-    let auto_app_attr = escape_html_text(auto_app.unwrap_or(""));
+    let auto_app_attr = auto_app
+        .and_then(|id| apps.iter().find(|app| app.app_id.eq_ignore_ascii_case(id)))
+        .map(|app| app.app_id)
+        .unwrap_or_default();
 
     PAY_HUB_HTML
-        .replace("{{AUTO_APP}}", &auto_app_attr)
+        .replace("{{AUTO_APP}}", auto_app_attr)
         .replace("{{BANK}}", &escape_html_text(norm_bank))
         .replace("{{ACCOUNT}}", &escape_html_text(&clean_acc))
         .replace("{{AMOUNT}}", &escape_html_text(&formatted_amount))
         .replace("{{RAW_AMOUNT}}", &amount.max(0).to_string())
         .replace("{{QR_IMG_URL}}", &escape_html_text(&qr_img_url))
+        .replace("{{PAY_URL}}", &escape_html_text(&self_return_base))
         .replace("{{HOLDER_ROW}}", &holder_row)
         .replace("{{MEMO_ROW}}", &memo_row)
         .replace("{{BANK_BUTTONS}}", &bank_buttons_html)

@@ -1,7 +1,10 @@
 use serde::Serialize;
 use urlencoding::encode;
 
-use crate::core::emvco::{normalize_bank_code_for_qr, sanitize_vietqr_account, sanitize_vietqr_name};
+use crate::core::emvco::{
+    normalize_bank_code_for_qr, resolve_bank, sanitize_vietqr_memo, sanitize_vietqr_name,
+    validate_vietqr_account,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BankAppDeeplinkSpec {
@@ -298,12 +301,12 @@ pub const BANK_APP_DEEPLINKS: [BankAppDeeplinkSpec; 35] = [
     },
     BankAppDeeplinkSpec {
         app_id: "vab",
-        app_name: "Vietbank Digital Plus",
+        app_name: "VIETABANK",
         bank_name: "Ngân hàng TMCP Việt Á",
         ios_scheme: Some("vabmobilebanking://"),
         android_intent_host: "",
         android_scheme: "vabmobilebanking",
-        android_package: "com.vn.vietbankomni",
+        android_package: "com.vn.vietaomni",
         autofill: false,
     },
     BankAppDeeplinkSpec {
@@ -388,13 +391,10 @@ pub fn build_android_intent_uri(spec: &BankAppDeeplinkSpec, fallback_url: &str) 
 }
 
 pub fn parse_ba_param(ba: &str) -> Option<(String, String)> {
-    let (acc_raw, bank_raw) = ba.trim().split_once('@')?;
-    let clean_acc = sanitize_vietqr_account(acc_raw);
-    let bank_norm = normalize_bank_code_for_qr(bank_raw);
-    if clean_acc.is_empty() || bank_norm.is_empty() {
-        return None;
-    }
-    Some((clean_acc, bank_norm.to_string()))
+    let (account, bank) = ba.split_once('@')?;
+    validate_vietqr_account(account).ok()?;
+    let (_, canonical) = resolve_bank(bank)?;
+    Some((account.to_owned(), canonical.to_owned()))
 }
 
 pub fn selectable_bank_app_deeplinks() -> Vec<&'static BankAppDeeplinkSpec> {
@@ -414,24 +414,26 @@ pub fn bank_app_launch_url_for_app(
     account_name: Option<&str>,
 ) -> Option<String> {
     let spec = find_bank_app_deeplink(target_app_id)?;
-    let clean_acc = sanitize_vietqr_account(receiving_account);
-    if clean_acc.is_empty() {
+    let clean_acc = validate_vietqr_account(receiving_account).ok()?;
+    let (_, canonical) = resolve_bank(receiving_bank_code)?;
+    if amount < 0 {
         return None;
     }
-    let receiving_norm = normalize_bank_code_for_qr(receiving_bank_code).to_ascii_lowercase();
+    let receiving_norm = canonical.to_ascii_lowercase();
     let base = public_origin.unwrap_or("").trim_end_matches('/');
 
     let mut hub_url = format!(
         "{base}/qr/pay?app={app}&ba={acc}@{bank}&am={am}",
         app = spec.app_id,
-        acc = encode(&clean_acc),
+        acc = encode(clean_acc),
         bank = encode(&receiving_norm),
-        am = amount.max(0)
+        am = amount
     );
     if let Some(m) = memo {
-        if !m.trim().is_empty() {
+        let clean_memo = sanitize_vietqr_memo(m, 50);
+        if !clean_memo.is_empty() {
             hub_url.push_str("&tn=");
-            hub_url.push_str(&encode(m.trim()));
+            hub_url.push_str(&encode(&clean_memo));
         }
     }
     if let Some(n) = account_name {

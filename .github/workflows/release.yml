@@ -12,7 +12,10 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  TAG_NAME: ${{ inputs.tag_name || github.ref_name }}
 
 jobs:
   build:
@@ -37,17 +40,19 @@ jobs:
             use_musl: true
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Resolve tag name
+      - name: Validate release tag
         shell: bash
         run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            echo "TAG_NAME=${{ github.event.inputs.tag_name }}" >> $GITHUB_ENV
-          else
-            echo "TAG_NAME=${GITHUB_REF_NAME}" >> $GITHUB_ENV
+          if ! [[ "$TAG_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Select an existing version tag, e.g. v0.2.0"
+            exit 1
           fi
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG_NAME }}
+          persist-credentials: false
 
       - name: Install musl-tools (Linux musl only)
         if: matrix.use_musl
@@ -58,6 +63,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.92.0
           targets: ${{ matrix.target }}
 
       - name: Rust Cache
@@ -65,8 +71,18 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      - name: Verify package version
+        shell: bash
+        run: |
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])' | tr -d '\r')
+          test "$TAG_NAME" = "v$VERSION" || { echo "::error::Tag does not match Cargo.toml"; exit 1; }
+
+      - name: Run native tests before packaging
+        if: matrix.use_musl != true
+        run: cargo test --locked
+
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package Windows archive
         if: matrix.os == 'windows-latest'
@@ -107,20 +123,10 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Resolve tag name
-        shell: bash
-        run: |
-          if [ -n "${{ github.event.inputs.tag_name }}" ]; then
-            echo "TAG_NAME=${{ github.event.inputs.tag_name }}" >> $GITHUB_ENV
-          else
-            echo "TAG_NAME=${GITHUB_REF_NAME}" >> $GITHUB_ENV
-          fi
-
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -141,7 +147,7 @@ jobs:
           name: VietQR Service ${{ env.TAG_NAME }}
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(env.TAG_NAME, '-') }}
           files: |
             dist-release/*.zip
             dist-release/*.tar.gz

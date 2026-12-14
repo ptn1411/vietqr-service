@@ -1,35 +1,50 @@
-use axum::extract::{Multipart, Query};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::body::Bytes;
+use axum::extract::{Multipart, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
 
 use crate::core::canvas::{
-    CenterLogo, QrFooterOptions, QrRenderOptions, QrTemplate, render_vietqr_with_options,
+    render_vietqr_with_options, CenterLogo, QrFooterOptions, QrRenderOptions, QrTemplate,
 };
 use crate::core::deeplink::{
     bank_app_launch_url_for_app, parse_ba_param, selectable_bank_app_deeplinks,
 };
 use crate::core::emvco::{
-    build_vietqr_payload, normalize_bank_code_for_qr, sanitize_vietqr_account,
-    sanitize_vietqr_memo, sanitize_vietqr_name,
+    build_vietqr_payload, normalize_bank_code_for_qr, sanitize_vietqr_memo, sanitize_vietqr_name,
 };
 use crate::core::halftone::{
+    compile_and_register_preset_json, compile_preset_json, create_preset_json, get_compiled_preset,
+    parse_hex_rgb, render_halftone_vietqr, render_halftone_with_preset, validate_artwork,
     DitherMethod, HalftoneColorMode, HalftoneParams, HalftonePresetJson,
-    compile_and_register_preset_json, create_and_register_preset, get_compiled_preset,
-    parse_hex_rgb, render_halftone_vietqr, render_halftone_with_preset,
 };
 use crate::server::web_hub::render_interactive_bank_pay_hub_html;
 use crate::ui::STUDIO_HTML;
 
-#[derive(Debug, Deserialize)]
+type ApiResult<T> = Result<T, StatusCode>;
+const BAD: StatusCode = StatusCode::BAD_REQUEST;
+
+// All entry points use the same payment aliases. Serde rejects duplicate fields
+// (including alias collisions) instead of silently choosing one of two orders.
+#[derive(Default, Deserialize)]
 pub struct QrQueryParams {
+    pub ba: Option<String>,
+    pub app: Option<String>,
     pub bank: Option<String>,
     pub acc: Option<String>,
+    #[serde(alias = "am")]
     pub amount: Option<i64>,
+    #[serde(alias = "des", alias = "tn")]
     pub memo: Option<String>,
-    pub des: Option<String>,
+    #[serde(alias = "bn")]
     pub name: Option<String>,
     pub template: Option<String>,
     pub showinfo: Option<bool>,
@@ -37,34 +52,21 @@ pub struct QrQueryParams {
     pub download: Option<bool>,
     pub footer1: Option<String>,
     pub footer2: Option<String>,
+    #[serde(alias = "logo")]
     pub badge: Option<String>,
-    pub logo: Option<String>,
     pub scale: Option<usize>,
     pub square: Option<bool>,
     pub dither: Option<String>,
     pub contrast: Option<f32>,
     pub brightness: Option<f32>,
     pub colormode: Option<String>,
+    #[serde(alias = "color")]
     pub fg: Option<String>,
-    pub color: Option<String>,
     pub bg: Option<String>,
     pub preset: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub struct PayQueryParams {
-    pub app: Option<String>,
-    pub ba: Option<String>,
-    pub bank: Option<String>,
-    pub acc: Option<String>,
-    pub am: Option<i64>,
-    pub amount: Option<i64>,
-    pub tn: Option<String>,
-    pub memo: Option<String>,
-    pub des: Option<String>,
-    pub bn: Option<String>,
-    pub name: Option<String>,
-}
+pub type PayQueryParams = QrQueryParams;
 
 #[derive(Debug, Serialize)]
 pub struct PayApiResponse {
@@ -73,18 +75,108 @@ pub struct PayApiResponse {
     pub launch_url: Option<String>,
 }
 
+struct Payment {
+    bank: String,
+    acc: String,
+    amount: i64,
+    memo: Option<String>,
+    name: Option<String>,
+    payload: String,
+}
+
+impl QrQueryParams {
+    fn payment(&self) -> ApiResult<Payment> {
+        let (acc, bank) = match (&self.ba, &self.bank, &self.acc) {
+            (Some(ba), None, None) => parse_ba_param(ba).ok_or(BAD)?,
+            (None, Some(bank), Some(acc)) => {
+                (acc.clone(), normalize_bank_code_for_qr(bank).to_owned())
+            }
+            _ => return Err(BAD),
+        };
+        let amount = self.amount.unwrap_or(0);
+        let memo = self.memo.as_deref().map(|m| sanitize_vietqr_memo(m, 50));
+        let name = self.name.as_deref().map(sanitize_vietqr_name);
+        // Also validate for the HTML hub: never display a recipient the QR
+        // builder would reject or substitute a demo account on parse failure.
+        let payload = build_vietqr_payload(&bank, &acc, amount, memo.as_deref(), name.as_deref())
+            .map_err(|_| BAD)?;
+        Ok(Payment {
+            bank,
+            acc,
+            amount,
+            memo,
+            name,
+            payload,
+        })
+    }
+
+    fn halftone(&self) -> ApiResult<HalftoneParams> {
+        let contrast = self.contrast.unwrap_or(1.25);
+        let brightness = self.brightness.unwrap_or(0.0);
+        if !contrast.is_finite() || !brightness.is_finite() {
+            return Err(BAD);
+        }
+        Ok(HalftoneParams {
+            dither: DitherMethod::from_str_opt(self.dither.as_deref()),
+            contrast,
+            brightness,
+            color_mode: HalftoneColorMode::from_str_opt(
+                self.colormode.as_deref().or(self.fg.as_deref()),
+            ),
+            fg_color: self
+                .fg
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or((15, 23, 42)),
+            bg_color: self
+                .bg
+                .as_deref()
+                .and_then(parse_hex_rgb)
+                .unwrap_or((255, 255, 255)),
+        })
+    }
+}
+
 pub fn app_router() -> Router {
+    app_router_with_admin(
+        &std::env::var("ADMIN_USER").unwrap_or_default(),
+        &std::env::var("ADMIN_PASSWORD").unwrap_or_default(),
+    )
+}
+
+/// Explicit configuration also allows isolated in-process tests without changing global environment.
+pub fn app_router_with_admin(username: &str, password: &str) -> Router {
+    let admin = Arc::new(AdminState::new(username, password));
     Router::new()
         .route("/", get(studio_handler))
-        .route("/api/qr.png", get(qr_png_get_handler).post(qr_png_post_handler))
+        .route(
+            "/api/qr.png",
+            get(qr_png_get_handler).post(qr_png_post_handler),
+        )
         .route("/qr.png", get(qr_png_get_handler))
         .route("/img", get(qr_png_get_handler).post(qr_png_post_handler))
         .route("/api/admin/login", post(admin_login_handler))
+        .route("/api/admin/logout", post(admin_logout_handler))
         .route("/api/halftone/preset", post(halftone_export_preset_handler))
         .route("/api/halftone/import", post(halftone_import_preset_handler))
         .route("/api/banks", get(banks_list_handler))
         .route("/api/pay", get(pay_api_handler))
         .route("/qr/pay", get(pay_hub_html_handler))
+        .layer(axum::middleware::map_response(private_response))
+        .with_state(admin)
+}
+
+async fn private_response(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
 }
 
 async fn studio_handler() -> Html<&'static str> {
@@ -95,561 +187,397 @@ async fn banks_list_handler() -> impl IntoResponse {
     Json(selectable_bank_app_deeplinks())
 }
 
-async fn qr_png_get_handler(Query(params): Query<QrQueryParams>) -> Response {
-    let bank_raw = params.bank.as_deref().unwrap_or("TPB");
-    let bank = normalize_bank_code_for_qr(bank_raw);
-    let acc = sanitize_vietqr_account(params.acc.as_deref().unwrap_or("69238686888"));
-    let amount = params.amount.unwrap_or(0);
-    let memo = params.memo.as_deref().or(params.des.as_deref());
-    let name = params.name.as_deref();
+// Only bounded work is moved off Tokio's network threads. Permits stay with
+// the actual worker even when the request times out or its client disconnects.
+async fn render_job(
+    job: impl FnOnce() -> ApiResult<Response> + Send + 'static,
+) -> ApiResult<Response> {
+    static IN_FLIGHT: Semaphore = Semaphore::const_new(28);
+    static WORKERS: Semaphore = Semaphore::const_new(4);
+    let permit = IN_FLIGHT
+        .try_acquire()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let worker = WORKERS
+        .acquire()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permits = (permit, worker);
+        job()
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+}
 
-    let payload = match build_vietqr_payload(bank, &acc, amount, memo, name) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to build VietQR payload: {e}"),
-            )
-                .into_response();
+#[derive(Default)]
+struct ImageRequest {
+    params: QrQueryParams,
+    artwork: Option<Bytes>,
+    preset_json: Option<Bytes>,
+}
+
+fn assign<T>(slot: &mut Option<T>, value: T) -> ApiResult<()> {
+    if slot.is_some() {
+        return Err(BAD);
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+fn parse_flag(text: &str) -> ApiResult<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "1" | "true" => Ok(true),
+        "0" | "false" => Ok(false),
+        _ => Err(BAD),
+    }
+}
+
+async fn read_form(mut multipart: Multipart) -> ApiResult<ImageRequest> {
+    let mut form = ImageRequest::default();
+    let params = &mut form.params;
+    while let Some(field) = multipart.next_field().await.map_err(|e| e.status())? {
+        let key = field.name().ok_or(BAD)?.to_owned();
+        let raw = field.bytes().await.map_err(|e| e.status())?;
+        if matches!(key.as_str(), "logo" | "halftone_img") {
+            if raw.is_empty() {
+                return Err(BAD);
+            }
+            assign(&mut form.artwork, raw)?;
+            continue;
         }
-    };
+        if key == "preset_json" {
+            assign(&mut form.preset_json, raw)?;
+            continue;
+        }
+        if raw.len() > 2048 {
+            return Err(BAD);
+        }
+        let text = std::str::from_utf8(&raw).map_err(|_| BAD)?;
+        match key.as_str() {
+            "ba" => assign(&mut params.ba, text.to_owned())?,
+            "bank" => assign(&mut params.bank, text.to_owned())?,
+            "acc" => assign(&mut params.acc, text.to_owned())?,
+            "amount" | "am" => assign(&mut params.amount, text.parse().map_err(|_| BAD)?)?,
+            "memo" | "des" | "tn" => assign(&mut params.memo, text.to_owned())?,
+            "name" | "bn" => assign(&mut params.name, text.to_owned())?,
+            "template" => assign(&mut params.template, text.to_owned())?,
+            "showinfo" => assign(&mut params.showinfo, parse_flag(text)?)?,
+            "fullacc" => assign(&mut params.fullacc, parse_flag(text)?)?,
+            "download" => assign(&mut params.download, parse_flag(text)?)?,
+            "footer1" => assign(&mut params.footer1, text.to_owned())?,
+            "footer2" => assign(&mut params.footer2, text.to_owned())?,
+            "badge" => assign(&mut params.badge, text.to_owned())?,
+            "scale" => assign(&mut params.scale, text.parse().map_err(|_| BAD)?)?,
+            "square" => assign(&mut params.square, parse_flag(text)?)?,
+            "dither" => assign(&mut params.dither, text.to_owned())?,
+            "contrast" => assign(&mut params.contrast, text.parse().map_err(|_| BAD)?)?,
+            "brightness" => assign(&mut params.brightness, text.parse().map_err(|_| BAD)?)?,
+            "colormode" => assign(&mut params.colormode, text.to_owned())?,
+            "fg" | "color" => assign(&mut params.fg, text.to_owned())?,
+            "bg" => assign(&mut params.bg, text.to_owned())?,
+            "preset" => assign(&mut params.preset, text.to_owned())?,
+            _ => {}
+        }
+    }
+    Ok(form)
+}
 
-    let scale = params.scale.unwrap_or(8);
-    let is_square = params.square.unwrap_or(false);
-    let show_info = params.showinfo.unwrap_or(true);
-    let full_acc = params.fullacc.unwrap_or(true);
+async fn qr_png_get_handler(Query(params): Query<QrQueryParams>) -> ApiResult<Response> {
+    render_job(move || {
+        render_png(ImageRequest {
+            params,
+            ..Default::default()
+        })
+    })
+    .await
+}
+
+async fn qr_png_post_handler(multipart: Multipart) -> ApiResult<Response> {
+    let form = read_form(multipart).await?;
+    render_job(move || render_png(form)).await
+}
+
+fn render_png(form: ImageRequest) -> ApiResult<Response> {
+    let p = form.params;
+    let payment = p.payment()?;
+    let scale = p.scale.unwrap_or(8);
+    if !(1..=16).contains(&scale) {
+        return Err(BAD);
+    }
+    let is_square = p.square.unwrap_or(false);
     let template = if is_square {
         QrTemplate::QrOnly
     } else {
-        QrTemplate::from_str_opt(params.template.as_deref())
+        QrTemplate::from_str_opt(p.template.as_deref())
     };
-
-    let badge_param = params.badge.as_deref().or(params.logo.as_deref());
-    let logo = if let Some(badge) = badge_param {
+    let logo = if let Some(bytes) = form.artwork.as_deref() {
+        validate_artwork(bytes).map_err(|_| BAD)?;
+        CenterLogo::ImageLogo(bytes)
+    } else if let Some(badge) = p.badge.as_deref() {
         let b = badge.trim();
-        if b.eq_ignore_ascii_case("none")
-            || b.eq_ignore_ascii_case("no")
-            || b.eq_ignore_ascii_case("false")
-            || b == "0"
-        {
+        if matches!(
+            b.to_ascii_lowercase().as_str(),
+            "none" | "no" | "false" | "0"
+        ) {
             CenterLogo::None
         } else {
             CenterLogo::TextBadge(b)
         }
     } else {
-        CenterLogo::AutoBadge(bank)
+        CenterLogo::AutoBadge(&payment.bank)
     };
-
-    let footer = QrFooterOptions {
-        line1: params.footer1.as_deref(),
-        line2: params.footer2.as_deref(),
-        is_square,
-    };
-
-    let render_opts = QrRenderOptions {
-        payload: &payload,
+    let opts = QrRenderOptions {
+        payload: &payment.payload,
         logo,
         template,
         scale,
-        show_info,
-        full_acc,
-        bank_code: bank,
-        account: &acc,
-        account_name: name,
-        amount,
-        memo,
-        footer,
+        show_info: p.showinfo.unwrap_or(true),
+        full_acc: p.fullacc.unwrap_or(true),
+        bank_code: &payment.bank,
+        account: &payment.acc,
+        account_name: payment.name.as_deref(),
+        amount: payment.amount,
+        memo: payment.memo.as_deref(),
+        footer: QrFooterOptions {
+            line1: p.footer1.as_deref(),
+            line2: p.footer2.as_deref(),
+            is_square,
+        },
     };
 
-    let render_result = if template == QrTemplate::Halftone {
-        let fg_raw = params.fg.as_deref().or(params.color.as_deref());
-        let has_color_override =
-            params.colormode.is_some() || fg_raw.is_some() || params.bg.is_some();
-        let ht = HalftoneParams {
-            dither: DitherMethod::from_str_opt(params.dither.as_deref()),
-            contrast: params.contrast.unwrap_or(1.25),
-            brightness: params.brightness.unwrap_or(0.0),
-            color_mode: HalftoneColorMode::from_str_opt(
-                params.colormode.as_deref().or(fg_raw),
-            ),
-            fg_color: fg_raw.and_then(parse_hex_rgb).unwrap_or((15, 23, 42)),
-            bg_color: params
-                .bg
-                .as_deref()
-                .and_then(parse_hex_rgb)
-                .unwrap_or((255, 255, 255)),
-        };
-        if let Some(ref pid) = params.preset {
-            if let Some(compiled) = get_compiled_preset(pid) {
-                let override_ht = if has_color_override { Some(ht) } else { None };
-                render_halftone_with_preset(&render_opts, &compiled, override_ht)
-            } else {
-                render_halftone_vietqr(&render_opts, ht)
+    let png = if template == QrTemplate::Halftone {
+        let ht = p.halftone()?;
+        let compiled = match (&p.preset, form.preset_json) {
+            (Some(_), Some(_)) => return Err(BAD),
+            (Some(id), None) => Some(get_compiled_preset(id).ok_or(StatusCode::NOT_FOUND)?),
+            (None, Some(raw)) => {
+                let preset = serde_json::from_slice(&raw).map_err(|_| BAD)?;
+                Some(compile_preset_json(&preset).map_err(|_| BAD)?)
             }
+            (None, None) => None,
+        };
+        if let Some(compiled) = compiled {
+            let has_overrides = p.colormode.is_some() || p.fg.is_some() || p.bg.is_some();
+            render_halftone_with_preset(&opts, &compiled, has_overrides.then_some(ht))
         } else {
-            render_halftone_vietqr(&render_opts, ht)
+            render_halftone_vietqr(&opts, ht)
         }
     } else {
-        render_vietqr_with_options(render_opts)
-    };
-
-    match render_result {
-        Ok(png_bytes) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            if params.download.unwrap_or(false) {
-                let filename = format!("vietqr-{}-{}.png", bank.to_ascii_lowercase(), acc);
-                if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-                    headers.insert(header::CONTENT_DISPOSITION, val);
-                }
-            }
-            (StatusCode::OK, headers, png_bytes).into_response()
+        if form.preset_json.is_some() || p.preset.is_some() {
+            return Err(BAD);
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Canvas render error: {e}"),
-        )
-            .into_response(),
+        render_vietqr_with_options(opts)
     }
+    .map_err(|_| BAD)?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
+    if p.download.unwrap_or(false) {
+        let disposition = format!(
+            "attachment; filename=\"vietqr-{}.png\"",
+            payment.bank.to_ascii_lowercase()
+        );
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&disposition).map_err(|_| BAD)?,
+        );
+    }
+    Ok((headers, png).into_response())
 }
 
-async fn qr_png_post_handler(mut multipart: Multipart) -> Response {
-    let mut bank = "TPB".to_string();
-    let mut acc = "69238686888".to_string();
-    let mut amount: i64 = 0;
-    let mut memo: Option<String> = None;
-    let mut name: Option<String> = None;
-    let mut template_str: Option<String> = None;
-    let mut show_info: bool = true;
-    let mut full_acc: bool = true;
-    let mut download: bool = false;
-    let mut footer1: Option<String> = None;
-    let mut footer2: Option<String> = None;
-    let mut badge: Option<String> = None;
-    let mut scale: usize = 8;
-    let mut square: bool = false;
-    let mut dither_str: Option<String> = None;
-    let mut contrast: f32 = 1.25;
-    let mut brightness: f32 = 0.0;
-    let mut colormode_str: Option<String> = None;
-    let mut fg_str: Option<String> = None;
-    let mut bg_str: Option<String> = None;
-    let mut preset_id_str: Option<String> = None;
-    let mut preset_json_str: Option<String> = None;
-    let mut logo_bytes: Option<Vec<u8>> = None;
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let field_name = field.name().unwrap_or_default().to_string();
-        if field_name == "logo" || field_name == "halftone_img" {
-            if let Ok(bytes) = field.bytes().await {
-                if !bytes.is_empty() {
-                    logo_bytes = Some(bytes.to_vec());
-                }
-            }
-        } else if let Ok(text) = field.text().await {
-            match field_name.as_str() {
-                "bank" => bank = text,
-                "acc" => acc = text,
-                "amount" => amount = text.parse().unwrap_or(0),
-                "memo" | "des" => memo = Some(text),
-                "name" => name = Some(text),
-                "template" => template_str = Some(text),
-                "showinfo" => show_info = text.eq_ignore_ascii_case("true") || text == "1",
-                "fullacc" => full_acc = text.eq_ignore_ascii_case("true") || text == "1",
-                "download" => download = text.eq_ignore_ascii_case("true") || text == "1",
-                "footer1" => footer1 = Some(text),
-                "footer2" => footer2 = Some(text),
-                "badge" => badge = Some(text),
-                "scale" => scale = text.parse().unwrap_or(8),
-                "square" => square = text.eq_ignore_ascii_case("true") || text == "1",
-                "dither" => dither_str = Some(text),
-                "contrast" => contrast = text.parse().unwrap_or(1.25),
-                "brightness" => brightness = text.parse().unwrap_or(0.0),
-                "colormode" => colormode_str = Some(text),
-                "fg" | "color" => fg_str = Some(text),
-                "bg" => bg_str = Some(text),
-                "preset" => preset_id_str = Some(text),
-                "preset_json" => preset_json_str = Some(text),
-                _ => {}
-            }
-        }
-    }
-
-    let norm_bank = normalize_bank_code_for_qr(&bank);
-    let clean_acc = sanitize_vietqr_account(&acc);
-
-    let payload = match build_vietqr_payload(
-        norm_bank,
-        &clean_acc,
-        amount,
-        memo.as_deref(),
-        name.as_deref(),
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to build VietQR payload: {e}"),
-            )
-                .into_response();
-        }
-    };
-
-    let template = if square {
-        QrTemplate::QrOnly
-    } else {
-        QrTemplate::from_str_opt(template_str.as_deref())
-    };
-
-    let logo = if let Some(ref img_bytes) = logo_bytes {
-        CenterLogo::ImageLogo(img_bytes)
-    } else if let Some(ref b) = badge {
-        let trimmed = b.trim();
-        if trimmed.eq_ignore_ascii_case("none")
-            || trimmed.eq_ignore_ascii_case("no")
-            || trimmed.eq_ignore_ascii_case("false")
-            || trimmed == "0"
-        {
-            CenterLogo::None
-        } else {
-            CenterLogo::TextBadge(trimmed)
-        }
-    } else {
-        CenterLogo::AutoBadge(norm_bank)
-    };
-
-    let footer = QrFooterOptions {
-        line1: footer1.as_deref(),
-        line2: footer2.as_deref(),
-        is_square: square,
-    };
-
-    let render_opts = QrRenderOptions {
-        payload: &payload,
-        logo,
-        template,
-        scale,
-        show_info,
-        full_acc,
-        bank_code: norm_bank,
-        account: &clean_acc,
-        account_name: name.as_deref(),
-        amount,
-        memo: memo.as_deref(),
-        footer,
-    };
-
-    let render_result = if template == QrTemplate::Halftone {
-        let has_color_override =
-            colormode_str.is_some() || fg_str.is_some() || bg_str.is_some();
-        let ht = HalftoneParams {
-            dither: DitherMethod::from_str_opt(dither_str.as_deref()),
-            contrast,
-            brightness,
-            color_mode: HalftoneColorMode::from_str_opt(
-                colormode_str.as_deref().or(fg_str.as_deref()),
-            ),
-            fg_color: fg_str
-                .as_deref()
-                .and_then(parse_hex_rgb)
-                .unwrap_or((15, 23, 42)),
-            bg_color: bg_str
-                .as_deref()
-                .and_then(parse_hex_rgb)
-                .unwrap_or((255, 255, 255)),
-        };
-
-        let compiled_preset = if let Some(ref json_raw) = preset_json_str {
-            serde_json::from_str::<HalftonePresetJson>(json_raw)
-                .ok()
-                .and_then(|parsed| compile_and_register_preset_json(&parsed).ok())
-        } else if let Some(ref pid) = preset_id_str {
-            get_compiled_preset(pid)
-        } else {
-            None
-        };
-
-        if let Some(compiled) = compiled_preset {
-            let override_ht = if has_color_override { Some(ht) } else { None };
-            render_halftone_with_preset(&render_opts, &compiled, override_ht)
-        } else {
-            render_halftone_vietqr(&render_opts, ht)
-        }
-    } else {
-        render_vietqr_with_options(render_opts)
-    };
-
-    match render_result {
-        Ok(png_bytes) => {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("image/png"));
-            headers.insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=300"),
-            );
-            if download {
-                let filename = format!("vietqr-{}-{}.png", norm_bank.to_ascii_lowercase(), clean_acc);
-                if let Ok(val) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")) {
-                    headers.insert(header::CONTENT_DISPOSITION, val);
-                }
-            }
-            (StatusCode::OK, headers, png_bytes).into_response()
-        }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Canvas render error: {e}"),
-        )
-            .into_response(),
-    }
-}
-
-async fn pay_api_handler(Query(params): Query<PayQueryParams>) -> Response {
-    let (clean_acc, norm_bank) = if let Some(ref ba) = params.ba {
-        parse_ba_param(ba).unwrap_or(("69238686888".to_string(), "TPB".to_string()))
-    } else {
-        let b = params.bank.as_deref().unwrap_or("TPB");
-        let a = params.acc.as_deref().unwrap_or("69238686888");
-        (
-            sanitize_vietqr_account(a),
-            normalize_bank_code_for_qr(b).to_string(),
-        )
-    };
-
-    let amount = params.am.or(params.amount).unwrap_or(0);
-    let memo = params.tn.as_deref().or(params.memo.as_deref()).or(params.des.as_deref());
-    let name = params.bn.as_deref().or(params.name.as_deref());
-
-    let payload = match build_vietqr_payload(&norm_bank, &clean_acc, amount, memo, name) {
-        Ok(p) => p,
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Failed to build payload: {e}"),
-            )
-                .into_response();
-        }
-    };
-
+async fn pay_api_handler(Query(params): Query<PayQueryParams>) -> ApiResult<Response> {
+    let p = params.payment()?;
     let mut qr_image_url = format!(
         "/api/qr.png?bank={}&acc={}&amount={}",
-        urlencoding::encode(&norm_bank),
-        urlencoding::encode(&clean_acc),
-        amount
+        urlencoding::encode(&p.bank),
+        urlencoding::encode(&p.acc),
+        p.amount
     );
-    if let Some(m) = memo {
+    if let Some(memo) = &p.memo {
         qr_image_url.push_str("&memo=");
-        qr_image_url.push_str(&urlencoding::encode(&sanitize_vietqr_memo(m, 50)));
+        qr_image_url.push_str(&urlencoding::encode(memo));
     }
-    if let Some(n) = name {
+    if let Some(name) = &p.name {
         qr_image_url.push_str("&name=");
-        qr_image_url.push_str(&urlencoding::encode(&sanitize_vietqr_name(n)));
+        qr_image_url.push_str(&urlencoding::encode(name));
     }
-
     let launch_url = params.app.as_deref().and_then(|app_id| {
-        bank_app_launch_url_for_app(None, app_id, &norm_bank, &clean_acc, amount, memo, name)
+        bank_app_launch_url_for_app(
+            None,
+            app_id,
+            &p.bank,
+            &p.acc,
+            p.amount,
+            p.memo.as_deref(),
+            p.name.as_deref(),
+        )
     });
-
-    Json(PayApiResponse {
-        payload,
+    Ok(Json(PayApiResponse {
+        payload: p.payload,
         qr_image_url,
         launch_url,
     })
-    .into_response()
+    .into_response())
 }
 
-async fn pay_hub_html_handler(Query(params): Query<PayQueryParams>) -> Html<String> {
-    let (clean_acc, norm_bank) = if let Some(ref ba) = params.ba {
-        parse_ba_param(ba).unwrap_or(("69238686888".to_string(), "TPB".to_string()))
-    } else {
-        let b = params.bank.as_deref().unwrap_or("TPB");
-        let a = params.acc.as_deref().unwrap_or("69238686888");
-        (
-            sanitize_vietqr_account(a),
-            normalize_bank_code_for_qr(b).to_string(),
-        )
-    };
-
-    let amount = params.am.or(params.amount).unwrap_or(0);
-    let memo = params.tn.as_deref().or(params.memo.as_deref()).or(params.des.as_deref());
-    let name = params.bn.as_deref().or(params.name.as_deref());
-
-    let html = render_interactive_bank_pay_hub_html(
-        &norm_bank,
-        &clean_acc,
-        amount,
-        memo,
-        name,
+async fn pay_hub_html_handler(Query(params): Query<PayQueryParams>) -> ApiResult<Html<String>> {
+    let p = params.payment()?;
+    Ok(Html(render_interactive_bank_pay_hub_html(
+        &p.bank,
+        &p.acc,
+        p.amount,
+        p.memo.as_deref(),
+        p.name.as_deref(),
         params.app.as_deref(),
-    );
-    Html(html)
+    )))
 }
 
-async fn halftone_export_preset_handler(mut multipart: Multipart) -> Response {
-    let mut dither_str: Option<String> = None;
-    let mut contrast: f32 = 1.25;
-    let mut brightness: f32 = 0.0;
-    let mut colormode_str: Option<String> = None;
-    let mut fg_str: Option<String> = None;
-    let mut bg_str: Option<String> = None;
-    let mut img_bytes: Option<Vec<u8>> = None;
-
-    while let Ok(Some(field)) = multipart.next_field().await {
-        let field_name = field.name().unwrap_or_default().to_string();
-        if field_name == "logo" || field_name == "halftone_img" {
-            if let Ok(bytes) = field.bytes().await {
-                if !bytes.is_empty() {
-                    img_bytes = Some(bytes.to_vec());
-                }
-            }
-        } else if let Ok(text) = field.text().await {
-            match field_name.as_str() {
-                "dither" => dither_str = Some(text),
-                "contrast" => contrast = text.parse().unwrap_or(1.25),
-                "brightness" => brightness = text.parse().unwrap_or(0.0),
-                "colormode" => colormode_str = Some(text),
-                "fg" | "color" => fg_str = Some(text),
-                "bg" => bg_str = Some(text),
-                _ => {}
-            }
-        }
-    }
-
-    let ht = HalftoneParams {
-        dither: DitherMethod::from_str_opt(dither_str.as_deref()),
-        contrast,
-        brightness,
-        color_mode: HalftoneColorMode::from_str_opt(
-            colormode_str.as_deref().or(fg_str.as_deref()),
-        ),
-        fg_color: fg_str
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .unwrap_or((15, 23, 42)),
-        bg_color: bg_str
-            .as_deref()
-            .and_then(parse_hex_rgb)
-            .unwrap_or((255, 255, 255)),
-    };
-
-    match create_and_register_preset(img_bytes.as_deref(), ht, true) {
-        Ok(preset_json) => (StatusCode::OK, Json(preset_json)).into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            format!("Failed to export Halftone preset: {e}"),
-        )
-            .into_response(),
-    }
+async fn halftone_export_preset_handler(multipart: Multipart) -> ApiResult<Response> {
+    let form = read_form(multipart).await?;
+    render_job(move || {
+        let preset = create_preset_json(form.artwork.as_deref(), form.params.halftone()?, true)
+            .map_err(|_| BAD)?;
+        Ok(Json(preset).into_response())
+    })
+    .await
 }
 
-#[derive(Debug, Deserialize)]
+const SESSION_TTL: Duration = Duration::from_secs(900);
+const MAX_SESSIONS: usize = 64;
+const LOGIN_WINDOW: Duration = Duration::from_secs(60);
+const MAX_LOGIN_FAILURES: usize = 30;
+
+#[derive(Deserialize)]
 pub struct AdminLoginRequest {
     pub username: String,
     pub password: String,
 }
 
-fn admin_credentials() -> (String, String) {
-    let user = std::env::var("ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
-    let pass = std::env::var("ADMIN_PASSWORD").unwrap_or_else(|_| "ptn1411@admin".to_string());
-    (user, pass)
+struct AdminState {
+    credentials: Option<(String, String)>,
+    sessions: Mutex<SessionStore>,
 }
 
-pub fn compute_admin_token(user: &str, pass: &str) -> String {
-    let mut hash: u64 = 0xcbf29ce484222325;
-    for b in user
-        .as_bytes()
-        .iter()
-        .chain(b":vietqr_admin_salt:")
-        .chain(pass.as_bytes())
-    {
-        hash ^= *b as u64;
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let mut hash2: u64 = hash ^ 0x84222325cbf29ce4;
-    for b in pass.as_bytes().iter().chain(user.as_bytes()) {
-        hash2 ^= *b as u64;
-        hash2 = hash2.wrapping_mul(0x100000001b3);
-    }
-    format!("adm_{:016x}{:016x}", hash, hash2)
+#[derive(Default)]
+struct SessionStore {
+    tokens: VecDeque<(String, Instant)>,
+    failures: VecDeque<Instant>,
 }
 
-fn verify_admin_headers(headers: &HeaderMap) -> bool {
-    let (user, pass) = admin_credentials();
-    let expected = compute_admin_token(&user, &pass);
-
-    if let Some(val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(bearer) = val.strip_prefix("Bearer ") {
-            if bearer.trim() == expected {
-                return true;
-            }
+impl AdminState {
+    fn new(username: &str, password: &str) -> Self {
+        let enabled = !username.trim().is_empty() && password.trim().len() >= 12;
+        Self {
+            credentials: enabled.then(|| (username.trim().to_owned(), password.to_owned())),
+            sessions: Mutex::default(),
         }
     }
-    if let Some(val) = headers.get("x-admin-token").and_then(|v| v.to_str().ok()) {
-        if val.trim() == expected {
-            return true;
+
+    fn login(&self, req: AdminLoginRequest) -> ApiResult<Response> {
+        let (user, password) = self
+            .credentials
+            .as_ref()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        sessions.failures.retain(|t| t.elapsed() < LOGIN_WINDOW);
+        if sessions.failures.len() >= MAX_LOGIN_FAILURES {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
         }
+        let matched = req.username.trim().as_bytes().ct_eq(user.as_bytes())
+            & req.password.as_bytes().ct_eq(password.as_bytes());
+        if !bool::from(matched) {
+            sessions.failures.push_back(Instant::now());
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let mut bytes = [0_u8; 32];
+        getrandom::fill(&mut bytes).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut token = String::with_capacity(64);
+        for byte in bytes {
+            use std::fmt::Write;
+            write!(token, "{byte:02x}").expect("writing to String");
+        }
+        sessions
+            .tokens
+            .retain(|(_, start)| start.elapsed() < SESSION_TTL);
+        if sessions.tokens.len() >= MAX_SESSIONS {
+            sessions.tokens.pop_front();
+        }
+        sessions.tokens.push_back((token.clone(), Instant::now()));
+        Ok(Json(serde_json::json!({
+            "status": "ok",
+            "username": user,
+            "token": token,
+            "expires_in": SESSION_TTL.as_secs(),
+        }))
+        .into_response())
     }
-    false
+
+    fn authorize(&self, headers: &HeaderMap, revoke: bool) -> ApiResult<()> {
+        let token = match (
+            headers.get(header::AUTHORIZATION),
+            headers.get("x-admin-token"),
+        ) {
+            (Some(auth), None) => auth.to_str().ok().and_then(|v| v.strip_prefix("Bearer ")),
+            (None, Some(raw)) => raw.to_str().ok(),
+            _ => None,
+        }
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        sessions
+            .tokens
+            .retain(|(_, start)| start.elapsed() < SESSION_TTL);
+        let index = sessions
+            .tokens
+            .iter()
+            .position(|(t, _)| bool::from(t.as_bytes().ct_eq(token.as_bytes())))
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        if revoke {
+            sessions.tokens.remove(index);
+        }
+        Ok(())
+    }
 }
 
-async fn admin_login_handler(Json(req): Json<AdminLoginRequest>) -> Response {
-    let (expected_user, expected_pass) = admin_credentials();
-    if req.username.trim() == expected_user && req.password == expected_pass {
-        let token = compute_admin_token(&expected_user, &expected_pass);
-        (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "username": expected_user,
-                "token": token,
-            })),
-        )
-            .into_response()
-    } else {
-        (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "Sai tài khoản hoặc mật khẩu Admin"
-            })),
-        )
-            .into_response()
-    }
+async fn admin_login_handler(
+    State(admin): State<Arc<AdminState>>,
+    request: Result<Json<AdminLoginRequest>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Response> {
+    let Json(req) = request.map_err(|_| BAD)?;
+    admin.login(req)
+}
+
+async fn admin_logout_handler(
+    State(admin): State<Arc<AdminState>>,
+    headers: HeaderMap,
+) -> ApiResult<StatusCode> {
+    admin.authorize(&headers, true)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn halftone_import_preset_handler(
+    State(admin): State<Arc<AdminState>>,
     headers: HeaderMap,
-    Json(preset_json): Json<HalftonePresetJson>,
-) -> Response {
-    if !verify_admin_headers(&headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({
-                "error": "Yêu cầu quyền Admin để nạp JSON mẫu lên server"
-            })),
-        )
-            .into_response();
-    }
-
-    match compile_and_register_preset_json(&preset_json) {
-        Ok(compiled) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "status": "ok",
-                "preset_id": compiled.preset_id,
-                "grid_w": compiled.grid_w,
-            })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            format!("Failed to import Halftone preset JSON: {e}"),
-        )
-            .into_response(),
-    }
+    request: axum::extract::Request,
+) -> ApiResult<Response> {
+    use axum::extract::FromRequest;
+    admin.authorize(&headers, false)?;
+    let Json(preset) = Json::<HalftonePresetJson>::from_request(request, &())
+        .await
+        .map_err(|e| e.status())?;
+    render_job(move || {
+        let compiled = compile_and_register_preset_json(&preset).map_err(|_| BAD)?;
+        Ok(Json(serde_json::json!({
+            "status": "ok",
+            "preset_id": compiled.preset_id,
+            "grid_w": compiled.grid_w,
+        }))
+        .into_response())
+    })
+    .await
 }

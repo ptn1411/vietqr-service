@@ -100,10 +100,10 @@ async fn run_full_p99_performance_benchmark() {
         let t0 = Instant::now();
         let payload = build_vietqr_payload(
             "TPB",
-            "69238686888",
+            "0012345678",
             500_000 + (i as i64),
-            Some("UNG HO PHAM THANH NAM - BENCHMARK TEST P99"),
-            Some("PHAM THANH NAM"),
+            Some("ORDER 1001 - BENCHMARK TEST P99"),
+            Some("TEST SHOP"),
         )
         .expect("payload build ok");
         assert!(!payload.is_empty());
@@ -119,10 +119,10 @@ async fn run_full_p99_performance_benchmark() {
     let mut qr_latencies_ms = Vec::with_capacity(qr_samples_count);
     let payload = build_vietqr_payload(
         "TPB",
-        "69238686888",
+        "0012345678",
         500_000,
-        Some("UNG HO PHAM THANH NAM"),
-        Some("PHAM THANH NAM"),
+        Some("ORDER 1001"),
+        Some("TEST SHOP"),
     )
     .unwrap();
 
@@ -137,10 +137,10 @@ async fn run_full_p99_performance_benchmark() {
             show_info: false,
             full_acc: true,
             bank_code: "TPB",
-            account: "69238686888",
-            account_name: Some("PHAM THANH NAM"),
+            account: "0012345678",
+            account_name: Some("TEST SHOP"),
             amount: 500_000,
-            memo: Some("UNG HO PHAM THANH NAM"),
+            memo: Some("ORDER 1001"),
             footer: QrFooterOptions {
                 line1: None,
                 line2: None,
@@ -171,10 +171,10 @@ async fn run_full_p99_performance_benchmark() {
             show_info: true,
             full_acc: true,
             bank_code: "TPB",
-            account: "69238686888",
-            account_name: Some("PHAM THANH NAM"),
+            account: "0012345678",
+            account_name: Some("TEST SHOP"),
             amount: 500_000,
-            memo: Some("DONATE"),
+            memo: Some("ORDER 1001"),
             footer: QrFooterOptions {
                 line1: None,
                 line2: None,
@@ -205,7 +205,7 @@ async fn run_full_p99_performance_benchmark() {
             let mut worker_latencies = Vec::with_capacity(requests_per_worker);
             for _ in 0..requests_per_worker {
                 let req = Request::builder()
-                    .uri("/api/pay?bank=TPB&acc=69238686888&amount=500000&memo=BENCHMARK&app=vcb")
+                    .uri("/api/pay?bank=TPB&acc=0012345678&amount=500000&memo=BENCHMARK&app=vcb")
                     .body(Body::empty())
                     .unwrap();
 
@@ -241,7 +241,7 @@ async fn run_full_p99_performance_benchmark() {
             let mut worker_latencies = Vec::with_capacity(img_per_worker);
             for _ in 0..img_per_worker {
                 let req = Request::builder()
-                    .uri("/api/qr.png?bank=TPB&acc=69238686888&amount=500000&square=true")
+                    .uri("/api/qr.png?bank=TPB&acc=0012345678&amount=500000&square=true")
                     .body(Body::empty())
                     .unwrap();
 

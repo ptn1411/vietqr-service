@@ -591,7 +591,7 @@ pub fn render_custom_vietqr(
             }
 
             // Composite Uploaded Image Logo inside cushion
-            if let Ok(dyn_img) = image::load_from_memory(logo_bytes) {
+            if let Ok(dyn_img) = crate::core::halftone::decode_artwork(logo_bytes) {
                 let max_logo_w = ((cushion_half_w - 4) * 2) as u32;
                 let max_logo_h = ((cushion_half_h - 4) * 2) as u32;
                 let (orig_w, orig_h) = dyn_img.dimensions();
@@ -1027,7 +1027,7 @@ fn composite_rgb_image(
     cushion_half_h: i32,
     logo_bytes: &[u8],
 ) {
-    if let Ok(dyn_img) = image::load_from_memory(logo_bytes) {
+    if let Ok(dyn_img) = crate::core::halftone::decode_artwork(logo_bytes) {
         let max_logo_w = ((cushion_half_w - 4) * 2) as u32;
         let max_logo_h = ((cushion_half_h - 4) * 2) as u32;
         let (orig_w, orig_h) = dyn_img.dimensions();
@@ -1072,7 +1072,19 @@ fn composite_rgb_image(
     }
 }
 
+fn render_qr_only(opts: &QrRenderOptions) -> Result<Vec<u8>> {
+    let footer = QrFooterOptions {
+        line1: None,
+        line2: None,
+        is_square: true,
+    };
+    render_custom_vietqr(opts.payload, opts.logo.clone(), footer, opts.scale)
+}
+
 pub fn render_standee_qr(opts: &QrRenderOptions) -> Result<Vec<u8>> {
+    if !opts.show_info {
+        return render_qr_only(opts);
+    }
     let clean_payload = opts.payload.trim();
     if clean_payload.is_empty() {
         bail!("QR payload cannot be empty");
@@ -1458,22 +1470,10 @@ pub fn render_vietqr_with_options(opts: QrRenderOptions) -> Result<Vec<u8>> {
         }
         QrTemplate::SePay => render_sepay_ptn_qr(&opts),
         QrTemplate::Standee => render_standee_qr(&opts),
-        QrTemplate::QrOnly => {
-            let footer = QrFooterOptions {
-                line1: None,
-                line2: None,
-                is_square: true,
-            };
-            render_custom_vietqr(opts.payload, opts.logo, footer, opts.scale)
-        }
+        QrTemplate::QrOnly => render_qr_only(&opts),
         QrTemplate::Compact => {
             if !opts.show_info {
-                let footer = QrFooterOptions {
-                    line1: None,
-                    line2: None,
-                    is_square: true,
-                };
-                render_custom_vietqr(opts.payload, opts.logo, footer, opts.scale)
+                render_qr_only(&opts)
             } else {
                 let bank_lbl = normalize_bank_code_for_qr(opts.bank_code);
                 let acc_lbl = format_bank_account_spaced(opts.account, opts.full_acc);
@@ -1493,12 +1493,7 @@ pub fn render_vietqr_with_options(opts: QrRenderOptions) -> Result<Vec<u8>> {
         }
         QrTemplate::Default => {
             if !opts.show_info {
-                let footer = QrFooterOptions {
-                    line1: None,
-                    line2: None,
-                    is_square: true,
-                };
-                render_custom_vietqr(opts.payload, opts.logo, footer, opts.scale)
+                render_qr_only(&opts)
             } else if opts.footer.line1.is_none() && opts.footer.line2.is_none() {
                 let bank_lbl = bank_display_name(opts.bank_code);
                 let acc_lbl = format_bank_account_spaced(opts.account, opts.full_acc);
@@ -1583,7 +1578,7 @@ fn blit_image_centered(
     center_y: i32,
     img_bytes: &[u8],
 ) {
-    if let Ok(dyn_img) = image::load_from_memory(img_bytes) {
+    if let Ok(dyn_img) = crate::core::halftone::decode_artwork(img_bytes) {
         let (w, h) = dyn_img.dimensions();
         let start_x = center_x - (w as i32 / 2);
         let start_y = center_y - (h as i32 / 2);
@@ -1691,6 +1686,9 @@ fn render_rgb_text_pair(
 }
 
 pub fn render_sepay_ptn_qr(opts: &QrRenderOptions) -> Result<Vec<u8>> {
+    if !opts.show_info {
+        return render_qr_only(opts);
+    }
     let clean_payload = opts.payload.trim();
     if clean_payload.is_empty() {
         bail!("QR payload cannot be empty");
@@ -1861,13 +1859,7 @@ pub fn render_sepay_ptn_qr(opts: &QrRenderOptions) -> Result<Vec<u8>> {
         let name_str = opts
             .account_name
             .map(sanitize_vietqr_name)
-            .unwrap_or_else(|| {
-                if opts.account == "69238686888" {
-                    "PHAM THANH NAM".to_string()
-                } else {
-                    "CHU TAI KHOAN".to_string()
-                }
-            });
+            .unwrap_or_default();
         let acc_formatted = format_bank_account_spaced(opts.account, opts.full_acc);
         let amount_str = if opts.amount > 0 {
             format_vnd_amount(opts.amount)
@@ -1876,7 +1868,7 @@ pub fn render_sepay_ptn_qr(opts: &QrRenderOptions) -> Result<Vec<u8>> {
         };
         let bank_name = bank_display_name(opts.bank_code);
 
-        // Line 1: Tên chủ TK: PHAM THANH NAM
+        // Line 1: Account holder
         render_rgb_text_pair(
             &font,
             &mut rgb_pixels,
@@ -1890,7 +1882,7 @@ pub fn render_sepay_ptn_qr(opts: &QrRenderOptions) -> Result<Vec<u8>> {
             (15, 23, 42), // Slate 900
         );
 
-        // Line 2: Số TK: 69238686888
+        // Line 2: Account number
         render_rgb_text_pair(
             &font,
             &mut rgb_pixels,

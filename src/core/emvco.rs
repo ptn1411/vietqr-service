@@ -1,4 +1,4 @@
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 
 /// Format CRC16-CCITT (False/0xFFFF) as uppercase 4-digit hexadecimal string.
 pub fn format_crc16(data: &[u8]) -> String {
@@ -27,16 +27,24 @@ pub fn strip_vietnamese_accents(s: &str) -> String {
             | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' => 'A',
             'd' | 'đ' => 'd',
             'D' | 'Đ' => 'D',
-            'e' | 'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => 'e',
-            'E' | 'É' | 'È' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => 'E',
+            'e' | 'é' | 'è' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' => {
+                'e'
+            }
+            'E' | 'É' | 'È' | 'Ẻ' | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => {
+                'E'
+            }
             'i' | 'í' | 'ì' | 'ỉ' | 'ĩ' | 'ị' => 'i',
             'I' | 'Í' | 'Ì' | 'Ỉ' | 'Ĩ' | 'Ị' => 'I',
             'o' | 'ó' | 'ò' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ớ'
             | 'ờ' | 'ở' | 'ỡ' | 'ợ' => 'o',
             'O' | 'Ó' | 'Ò' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ơ' | 'Ớ'
             | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => 'O',
-            'u' | 'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => 'u',
-            'U' | 'Ú' | 'Ù' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => 'U',
+            'u' | 'ú' | 'ù' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' => {
+                'u'
+            }
+            'U' | 'Ú' | 'Ù' | 'Ủ' | 'Ũ' | 'Ụ' | 'Ư' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => {
+                'U'
+            }
             'y' | 'ý' | 'ỳ' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
             'Y' | 'Ý' | 'Ỳ' | 'Ỷ' | 'Ỹ' | 'Ỵ' => 'Y',
             other => other,
@@ -86,149 +94,125 @@ pub fn sanitize_vietqr_name(name: &str) -> String {
     }
 }
 
-/// Sanitize account number by removing spaces, hyphens, periods.
+/// Tag 38 contains 44 bytes of fixed fields plus the account. A TLV length has
+/// two digits, so reject overflow rather than emitting a three-digit length.
+/// Do not strip characters: that could create a different, valid recipient.
+pub fn validate_vietqr_account(account: &str) -> Result<&str> {
+    if !(1..=55).contains(&account.len()) || !account.bytes().all(|c| c.is_ascii_alphanumeric()) {
+        bail!("Account must contain 1 to 55 ASCII letters or digits");
+    }
+    Ok(account)
+}
+
+/// Legacy display helper. Invalid identifiers never become a partial account.
 pub fn sanitize_vietqr_account(account: &str) -> String {
-    account
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
+    validate_vietqr_account(account)
+        .unwrap_or_default()
+        .to_owned()
 }
 
-/// Map bank short code or alias to 6-digit NAPAS BIN for 65+ Vietnamese financial institutions.
+/// Receiving institutions: (BIN, canonical code, other accepted aliases).
+/// Not the same thing as the list of payer apps with launch links.
+pub const VIETQR_BANKS: &[(&str, &str, &[&str])] = &[
+    ("970436", "VCB", &["VIETCOMBANK"]),
+    ("970415", "ICB", &["CTG", "VIETINBANK"]),
+    ("970418", "BIDV", &["BID"]),
+    ("970405", "VBA", &["AGRI", "AGRIBANK", "VARB", "VBARD"]),
+    ("970407", "TCB", &["TECHCOMBANK"]),
+    ("970416", "ACB", &[]),
+    ("970432", "VPB", &["VPBANK"]),
+    ("970422", "MB", &["MBB", "MBBANK"]),
+    ("970423", "TPB", &["TIENPHONG", "TPBANK"]),
+    ("970403", "STB", &["SACOMBANK"]),
+    ("970437", "HDB", &["HDBANK"]),
+    ("970441", "VIB", &[]),
+    ("970443", "SHB", &[]),
+    ("970426", "MSB", &["MARITIMEBANK"]),
+    ("970448", "OCB", &[]),
+    ("970431", "EIB", &["EXIMBANK"]),
+    ("970449", "LPB", &["LIENVIETPOSTBANK", "LPBANK"]),
+    ("970440", "SEAB", &["SEABANK"]),
+    ("970454", "VCCB", &["BVBANK", "VIETCAPITALBANK"]),
+    ("546034", "CAKE", &[]),
+    ("963388", "TIMO", &[]),
+    ("970429", "SCB", &[]),
+    ("970425", "ABB", &["ABBANK"]),
+    ("970409", "BAB", &["BACABANK"]),
+    ("970438", "BVB", &["BAOVIET", "BAOVIETBANK"]),
+    ("970444", "CBB", &["CBBANK"]),
+    ("970408", "GPB", &["GPBANK"]),
+    ("970452", "KLB", &["KIENLONGBANK"]),
+    ("970428", "NAB", &["NAMA", "NAMABANK"]),
+    ("970419", "NCB", &[]),
+    ("970414", "MBV", &["OCEANBANK"]),
+    ("970430", "PGB", &["PGBANK"]),
+    ("970412", "PVCB", &["PVCOMBANK"]),
+    ("970400", "SGB", &["SAIGONBANK", "SGICB"]),
+    ("970427", "VAB", &["VIETA", "VIETABANK"]),
+    ("970433", "VIETBANK", &[]),
+    ("970446", "COOPBANK", &[]),
+    ("546035", "Ubank", &[]),
+    ("970406", "Vikki", &[]),
+    ("999888", "VBSP", &[]),
+    (
+        "971005",
+        "VTLMONEY",
+        &["VIETTEL", "VIETTELMONEY", "VIETTELPAY"],
+    ),
+    ("971011", "VNPTMONEY", &["VNPT"]),
+    ("971025", "MOMO", &[]),
+    ("971101", "ZALOPAY", &["ZALO"]),
+    ("971133", "PVDB", &[]),
+    ("977777", "MAFC", &[]),
+    ("422589", "CIMB", &[]),
+    ("796500", "DBS", &[]),
+    ("970442", "HLBVN", &["HONGLLEONG", "HONGLEONG"]),
+    ("458761", "HSBC", &[]),
+    ("970455", "IBKHN", &[]),
+    ("970456", "IBKHCM", &[]),
+    ("970434", "IVB", &["INDOVINABANK"]),
+    ("801011", "NHB", &["NONGHYUP"]),
+    ("970439", "PBVN", &["PUBLICBANK"]),
+    ("970410", "SCVN", &["STANDARDCHARTERED"]),
+    ("970424", "SHBVN", &["SHINHAN", "SHINHANBANK"]),
+    ("970458", "UOB", &["UNITEDOVERSEAS"]),
+    ("970421", "VRB", &[]),
+    ("970457", "WVN", &["WOORI", "WOORIBANK"]),
+    ("970462", "KBHN", &[]),
+    ("970463", "KBHCM", &[]),
+    ("668888", "KBANK", &[]),
+    ("533948", "CITIBANK", &[]),
+    ("970466", "KEBHANAHCM", &[]),
+    ("970467", "KEBHANAHN", &[]),
+];
+
+pub(super) fn resolve_bank(code: &str) -> Option<(&'static str, &'static str)> {
+    let key = code.trim();
+    VIETQR_BANKS.iter().find_map(|&(bin, canonical, aliases)| {
+        (bin == key
+            || canonical.eq_ignore_ascii_case(key)
+            || aliases.iter().any(|alias| alias.eq_ignore_ascii_case(key)))
+        .then_some((bin, canonical))
+    })
+}
+
 pub fn bank_code_to_bin(code: &str) -> Option<&'static str> {
-    let clean = code.trim().to_ascii_uppercase();
-    match clean.as_str() {
-        "970436" | "VCB" | "VIETCOMBANK" => Some("970436"),
-        "970415" | "CTG" | "ICB" | "VIETINBANK" => Some("970415"),
-        "970418" | "BID" | "BIDV" => Some("970418"),
-        "970405" | "AGRI" | "AGRIBANK" | "VARB" | "VBA" | "VBARD" => Some("970405"),
-        "970407" | "TCB" | "TECHCOMBANK" => Some("970407"),
-        "970416" | "ACB" => Some("970416"),
-        "970432" | "VPB" | "VPBANK" => Some("970432"),
-        "970422" | "MB" | "MBB" | "MBBANK" => Some("970422"),
-        "970423" | "TIENPHONG" | "TPB" | "TPBANK" => Some("970423"),
-        "970403" | "SACOMBANK" | "STB" => Some("970403"),
-        "970437" | "HDB" | "HDBANK" => Some("970437"),
-        "970441" | "VIB" => Some("970441"),
-        "970443" | "SHB" => Some("970443"),
-        "970426" | "MARITIMEBANK" | "MSB" => Some("970426"),
-        "970448" | "OCB" => Some("970448"),
-        "970431" | "EIB" | "EXIMBANK" => Some("970431"),
-        "970449" | "LIENVIETPOSTBANK" | "LPB" | "LPBANK" => Some("970449"),
-        "970440" | "SEAB" | "SEABANK" => Some("970440"),
-        "970454" | "BVBANK" | "VCCB" | "VIETCAPITALBANK" => Some("970454"),
-        "546034" | "CAKE" => Some("546034"),
-        "963388" | "TIMO" => Some("963388"),
-        "970429" | "SCB" => Some("970429"),
-        "970425" | "ABB" | "ABBANK" => Some("970425"),
-        "970409" | "BAB" | "BACABANK" => Some("970409"),
-        "970438" | "BAOVIET" | "BAOVIETBANK" | "BVB" => Some("970438"),
-        "970444" | "CBB" | "CBBANK" => Some("970444"),
-        "970408" | "GPB" | "GPBANK" => Some("970408"),
-        "970452" | "KIENLONGBANK" | "KLB" => Some("970452"),
-        "970428" | "NAB" | "NAMA" | "NAMABANK" => Some("970428"),
-        "970419" | "NCB" => Some("970419"),
-        "970414" | "MBV" | "OCEANBANK" => Some("970414"),
-        "970430" | "PGB" | "PGBANK" => Some("970430"),
-        "970412" | "PVCOMBANK" | "PVCB" => Some("970412"),
-        "970400" | "SAIGONBANK" | "SGB" | "SGICB" => Some("970400"),
-        "970427" | "VAB" | "VIETA" | "VIETABANK" => Some("970427"),
-        "970433" | "VIETBANK" => Some("970433"),
-        "970446" | "COOPBANK" => Some("970446"),
-        "546035" | "UBANK" => Some("546035"),
-        "970406" | "VIKKI" => Some("970406"),
-        "999888" | "VBSP" => Some("999888"),
-        "971005" | "VIETTEL" | "VIETTELMONEY" | "VIETTELPAY" | "VTLMONEY" => Some("971005"),
-        "971011" | "VNPT" | "VNPTMONEY" => Some("971011"),
-        "971025" | "MOMO" => Some("971025"),
-        "971101" | "ZALO" | "ZALOPAY" => Some("971101"),
-        "971133" | "PVDB" => Some("971133"),
-        "977777" | "MAFC" => Some("977777"),
-        "422589" | "CIMB" => Some("422589"),
-        "796500" | "DBS" => Some("796500"),
-        "970442" | "HLBVN" | "HONGLLEONG" => Some("970442"),
-        "458761" | "HSBC" => Some("458761"),
-        "970455" | "IBKHN" => Some("970455"),
-        "970456" | "IBKHCM" => Some("970456"),
-        "970434" | "IVB" | "INDOVINABANK" => Some("970434"),
-        "801011" | "NHB" | "NONGHYUP" => Some("801011"),
-        "970439" | "PBVN" | "PUBLICBANK" => Some("970439"),
-        "970410" | "SCVN" | "STANDARDCHARTERED" => Some("970410"),
-        "970424" | "SHBVN" | "SHINHAN" | "SHINHANBANK" => Some("970424"),
-        "970458" | "UNITEDOVERSEAS" | "UOB" => Some("970458"),
-        "970421" | "VRB" => Some("970421"),
-        "970457" | "WOORI" | "WOORIBANK" | "WVN" => Some("970457"),
-        "970462" | "KBHN" => Some("970462"),
-        "970463" | "KBHCM" => Some("970463"),
-        "668888" | "KBANK" => Some("668888"),
-        "533948" | "CITIBANK" => Some("533948"),
-        "970466" | "KEBHANAHCM" => Some("970466"),
-        "970467" | "KEBHANAHN" => Some("970467"),
-        _ => None,
-    }
+    resolve_bank(code).map(|(bin, _)| bin)
 }
 
-/// Normalize bank code to standard display/lookup key.
+/// Unknown banks have a generic display label only, not a usable BIN.
 pub fn normalize_bank_code_for_qr(code: &str) -> &'static str {
-    let clean = code.trim().to_ascii_uppercase();
-    match clean.as_str() {
-        "970436" | "VCB" | "VIETCOMBANK" => "VCB",
-        "970415" | "CTG" | "ICB" | "VIETINBANK" => "ICB",
-        "970418" | "BID" | "BIDV" => "BIDV",
-        "970422" | "MB" | "MBB" | "MBBANK" => "MB",
-        "970407" | "TCB" | "TECHCOMBANK" => "TCB",
-        "970416" | "ACB" => "ACB",
-        "970432" | "VPB" | "VPBANK" => "VPB",
-        "970423" | "TIENPHONG" | "TPB" | "TPBANK" => "TPB",
-        "970403" | "SACOMBANK" | "STB" => "STB",
-        "970405" | "AGRI" | "AGRIBANK" | "VARB" | "VBA" | "VBARD" => "VBA",
-        "970441" | "VIB" => "VIB",
-        "970443" | "SHB" => "SHB",
-        "970426" | "MARITIMEBANK" | "MSB" => "MSB",
-        "970448" | "OCB" => "OCB",
-        "970437" | "HDB" | "HDBANK" => "HDB",
-        "970449" | "LIENVIETPOSTBANK" | "LPB" | "LPBANK" => "LPB",
-        "970431" | "EIB" | "EXIMBANK" => "EIB",
-        "970440" | "SEAB" | "SEABANK" => "SEAB",
-        "970454" | "BVBANK" | "VCCB" | "VIETCAPITALBANK" => "VCCB",
-        "546034" | "CAKE" => "CAKE",
-        "963388" | "TIMO" => "TIMO",
-        "970429" | "SCB" => "SCB",
-        "970425" | "ABB" | "ABBANK" => "ABB",
-        "970409" | "BAB" | "BACABANK" => "BAB",
-        "970438" | "BAOVIET" | "BAOVIETBANK" | "BVB" => "BVB",
-        "970444" | "CBB" | "CBBANK" => "CBB",
-        "970408" | "GPB" | "GPBANK" => "GPB",
-        "970452" | "KIENLONGBANK" | "KLB" => "KLB",
-        "970428" | "NAB" | "NAMA" | "NAMABANK" => "NAB",
-        "970419" | "NCB" => "NCB",
-        "970414" | "MBV" | "OCEANBANK" => "MBV",
-        "970430" | "PGB" | "PGBANK" => "PGB",
-        "970412" | "PVCOMBANK" | "PVCB" => "PVCB",
-        "970400" | "SAIGONBANK" | "SGB" | "SGICB" => "SGB",
-        "970427" | "VAB" | "VIETA" | "VIETABANK" => "VAB",
-        "970433" | "VIETBANK" => "VIETBANK",
-        "970446" | "COOPBANK" => "COOPBANK",
-        "546035" | "UBANK" => "Ubank",
-        "970406" | "VIKKI" => "Vikki",
-        "999888" | "VBSP" => "VBSP",
-        "971005" | "VIETTEL" | "VIETTELMONEY" | "VIETTELPAY" | "VTLMONEY" => "VTLMONEY",
-        "971011" | "VNPT" | "VNPTMONEY" => "VNPTMONEY",
-        "971025" | "MOMO" => "MOMO",
-        "971101" | "ZALO" | "ZALOPAY" => "ZALOPAY",
-        "422589" | "CIMB" => "CIMB",
-        "796500" | "DBS" => "DBS",
-        "458761" | "HSBC" => "HSBC",
-        "970458" | "UNITEDOVERSEAS" | "UOB" => "UOB",
-        "970457" | "WOORI" | "WOORIBANK" | "WVN" => "WVN",
-        _ => "VIETQR",
-    }
+    resolve_bank(code).map_or("VIETQR", |(_, label)| label)
 }
 
-/// Helper function to build EMVCo TLV element: Tag (2 digits) + Length (2 digits) + Value
+/// EMVCo TLV: two numeric tag digits, two length digits, then the value.
 #[inline]
-pub fn emvco_tlv(tag: &str, val: &str) -> String {
-    format!("{}{:02}{}", tag, val.len(), val)
+pub fn emvco_tlv(tag: &str, val: &str) -> Result<String> {
+    if tag.len() != 2 || !tag.bytes().all(|b| b.is_ascii_digit()) || !(1..=99).contains(&val.len())
+    {
+        bail!("Invalid EMVCo tag or length");
+    }
+    Ok(format!("{tag}{:02}{val}", val.len()))
 }
 
 /// Build standard VietQR (NAPAS247) payload string with CRC16 checksum.
@@ -242,32 +226,32 @@ pub fn build_vietqr_payload(
     let bin = bank_code_to_bin(bank_code)
         .ok_or_else(|| anyhow::anyhow!("Unsupported or unknown bank code: {bank_code}"))?;
 
-    let clean_acc = sanitize_vietqr_account(account);
-    if clean_acc.is_empty() {
-        bail!("Account number cannot be empty");
+    let clean_acc = validate_vietqr_account(account)?;
+    if amount < 0 {
+        bail!("Amount cannot be negative");
     }
 
     // EMVCo Tag 38 (Merchant Account Information)
-    let tag_guid = emvco_tlv("00", "A000000727");
-    let tag_bin = emvco_tlv("00", bin);
-    let tag_acc = emvco_tlv("01", &clean_acc);
+    let tag_guid = emvco_tlv("00", "A000000727")?;
+    let tag_bin = emvco_tlv("00", bin)?;
+    let tag_acc = emvco_tlv("01", clean_acc)?;
     let tag_napas_sub = format!("{}{}", tag_bin, tag_acc);
-    let tag_napas = emvco_tlv("01", &tag_napas_sub);
-    let tag_service = emvco_tlv("02", "QRIBFTTA");
+    let tag_napas = emvco_tlv("01", &tag_napas_sub)?;
+    let tag_service = emvco_tlv("02", "QRIBFTTA")?;
     let tag38_val = format!("{}{}{}", tag_guid, tag_napas, tag_service);
-    let tag38 = emvco_tlv("38", &tag38_val);
+    let tag38 = emvco_tlv("38", &tag38_val)?;
 
-    let tag00 = emvco_tlv("00", "01"); // Format Indicator: 01
+    let tag00 = emvco_tlv("00", "01")?; // Format Indicator: 01
     let tag01 = if amount > 0 {
-        emvco_tlv("01", "12") // Dynamic QR (one-time specific amount)
+        emvco_tlv("01", "12")? // Dynamic QR (one-time specific amount)
     } else {
-        emvco_tlv("01", "11") // Static QR
+        emvco_tlv("01", "11")? // Static QR
     };
-    let tag53 = emvco_tlv("53", "704"); // Currency: VND (704)
-    let tag58 = emvco_tlv("58", "VN"); // Country code: VN
+    let tag53 = emvco_tlv("53", "704")?; // Currency: VND (704)
+    let tag58 = emvco_tlv("58", "VN")?; // Country code: VN
 
     let tag54 = if amount > 0 {
-        emvco_tlv("54", &amount.to_string())
+        emvco_tlv("54", &amount.to_string())?
     } else {
         String::new()
     };
@@ -275,7 +259,7 @@ pub fn build_vietqr_payload(
     let tag59 = if let Some(raw_name) = account_name {
         let clean_name = sanitize_vietqr_name(raw_name);
         if !clean_name.is_empty() {
-            emvco_tlv("59", &clean_name)
+            emvco_tlv("59", &clean_name)?
         } else {
             String::new()
         }
@@ -286,8 +270,8 @@ pub fn build_vietqr_payload(
     let tag62 = if let Some(m) = memo {
         let clean_memo = sanitize_vietqr_memo(m, 50);
         if !clean_memo.is_empty() {
-            let sub08 = emvco_tlv("08", &clean_memo);
-            emvco_tlv("62", &sub08)
+            let sub08 = emvco_tlv("08", &clean_memo)?;
+            emvco_tlv("62", &sub08)?
         } else {
             String::new()
         }
@@ -369,8 +353,8 @@ pub fn detect_qr_center_label(content: &str) -> &'static str {
 pub fn qr_center_badge_brand_color(label: &str) -> (u8, u8, u8) {
     match label.trim().to_ascii_uppercase().as_str() {
         "VCB" => (0, 114, 54), // Vietcombank Forest Green (#007236)
-        "MB" | "ACB" | "ICB" | "VIB" | "SHB" | "STB" | "BVB" | "CBB" | "GPB" | "KLB"
-        | "MBV" | "PVCB" | "SGB" | "VAB" | "UOB" | "WVN" | "DBS" | "CIMB" => {
+        "MB" | "ACB" | "ICB" | "VIB" | "SHB" | "STB" | "BVB" | "CBB" | "GPB" | "KLB" | "MBV"
+        | "PVCB" | "SGB" | "VAB" | "UOB" | "WVN" | "DBS" | "CIMB" => {
             (24, 73, 214) // Royal Banking Blue (#1849D6)
         }
         "TCB" | "VBA" | "MSB" | "HDB" | "SCB" | "LPB" | "NCB" | "HSBC" => {
@@ -387,42 +371,42 @@ pub fn qr_center_badge_brand_color(label: &str) -> (u8, u8, u8) {
 
 /// Return full friendly Vietnamese bank name for display.
 pub fn bank_display_name(code: &str) -> &'static str {
-    let clean = code.trim().to_ascii_uppercase();
-    match clean.as_str() {
-        "970423" | "TIENPHONG" | "TPB" | "TPBANK" => "TPBank (Tien Phong)",
-        "970436" | "VCB" | "VIETCOMBANK" => "Vietcombank (Ngoai Thuong)",
-        "970422" | "MB" | "MBB" | "MBBANK" => "MB Bank (Quan Doi)",
-        "970407" | "TCB" | "TECHCOMBANK" => "Techcombank (Ky Thuong)",
-        "970418" | "BID" | "BIDV" => "BIDV (Dau tu & Phat trien)",
-        "970415" | "CTG" | "ICB" | "VIETINBANK" => "VietinBank (Cong Thuong)",
-        "970432" | "VPB" | "VPBANK" => "VPBank (Viet Nam Thinh Vuong)",
-        "970416" | "ACB" => "ACB (A Chau)",
-        "970405" | "AGRI" | "AGRIBANK" | "VARB" | "VBA" | "VBARD" => "Agribank (Nong Nghiep & PTNT)",
-        "970441" | "VIB" => "VIB (Quoc Te)",
-        "970443" | "SHB" => "SHB (Sai Gon - Ha Noi)",
-        "970403" | "SACOMBANK" | "STB" => "Sacombank (Sai Gon Thuong Tin)",
-        "970426" | "MARITIMEBANK" | "MSB" => "MSB (Hang Hai)",
-        "970448" | "OCB" => "OCB (Phuong Dong)",
-        "970437" | "HDB" | "HDBANK" => "HDBank (Phat trien TP.HCM)",
-        "970449" | "LIENVIETPOSTBANK" | "LPB" | "LPBANK" => "LPBank (Loc Phat)",
-        "970440" | "SEAB" | "SEABANK" => "SeABank (Dong Nam A)",
-        "546034" | "CAKE" => "CAKE by VPBank",
-        "963388" | "TIMO" => "Timo by BVBank",
-        "970454" | "BVBANK" | "VCCB" | "VIETCAPITALBANK" => "BVBank (Ban Viet)",
-        "970425" | "ABB" | "ABBANK" => "ABBank (An Binh)",
-        "970431" | "EIB" | "EXIMBANK" => "Eximbank (Xuat Nhap Khau)",
-        "970428" | "NAB" | "NAMA" | "NAMABANK" => "Nam A Bank (Nam A)",
-        "970419" | "NCB" => "NCB (Quoc Dan)",
-        "970438" | "BAOVIET" | "BAOVIETBANK" | "BVB" => "BaoViet Bank (Bao Viet)",
-        "970452" | "KIENLONGBANK" | "KLB" => "KienlongBank (Kien Long)",
-        "970412" | "PVCOMBANK" | "PVCB" => "PVcomBank (Dai Chung)",
-        "970400" | "SAIGONBANK" | "SGB" | "SGICB" => "Saigonbank (Sai Gon Cong Thuong)",
-        "970427" | "VAB" | "VIETA" | "VIETABANK" => "VietABank (Viet A)",
-        "970457" | "WOORI" | "WOORIBANK" | "WVN" => "Woori Bank Vietnam",
-        "970424" | "SHBVN" | "SHINHAN" | "SHINHANBANK" => "Shinhan Bank Vietnam",
-        "458761" | "HSBC" => "HSBC Vietnam",
-        "422589" | "CIMB" => "CIMB Bank Vietnam",
-        _ => "Ngan Hang 24/7 (VietQR)",
+    match normalize_bank_code_for_qr(code) {
+        "TPB" => "TPBank (Tien Phong)",
+        "VCB" => "Vietcombank (Ngoai Thuong)",
+        "MB" => "MB Bank (Quan Doi)",
+        "TCB" => "Techcombank (Ky Thuong)",
+        "BIDV" => "BIDV (Dau tu & Phat trien)",
+        "ICB" => "VietinBank (Cong Thuong)",
+        "VPB" => "VPBank (Viet Nam Thinh Vuong)",
+        "ACB" => "ACB (A Chau)",
+        "VBA" => "Agribank (Nong Nghiep & PTNT)",
+        "VIB" => "VIB (Quoc Te)",
+        "SHB" => "SHB (Sai Gon - Ha Noi)",
+        "STB" => "Sacombank (Sai Gon Thuong Tin)",
+        "MSB" => "MSB (Hang Hai)",
+        "OCB" => "OCB (Phuong Dong)",
+        "HDB" => "HDBank (Phat trien TP.HCM)",
+        "LPB" => "LPBank (Loc Phat)",
+        "SEAB" => "SeABank (Dong Nam A)",
+        "CAKE" => "CAKE by VPBank",
+        "TIMO" => "Timo by BVBank",
+        "VCCB" => "BVBank (Ban Viet)",
+        "ABB" => "ABBank (An Binh)",
+        "EIB" => "Eximbank (Xuat Nhap Khau)",
+        "NAB" => "Nam A Bank (Nam A)",
+        "NCB" => "NCB (Quoc Dan)",
+        "BVB" => "BaoViet Bank (Bao Viet)",
+        "KLB" => "KienlongBank (Kien Long)",
+        "PVCB" => "PVcomBank (Dai Chung)",
+        "SGB" => "Saigonbank (Sai Gon Cong Thuong)",
+        "VAB" => "VietABank (Viet A)",
+        "WVN" => "Woori Bank Vietnam",
+        "SHBVN" => "Shinhan Bank Vietnam",
+        "HSBC" => "HSBC Vietnam",
+        "CIMB" => "CIMB Bank Vietnam",
+        "VIETQR" => "Ngan Hang 24/7 (VietQR)",
+        label => label,
     }
 }
 
