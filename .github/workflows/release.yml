@@ -74,15 +74,15 @@ jobs:
       - name: Verify package version
         shell: bash
         run: |
-          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(json.load(sys.stdin)["packages"][0]["version"])' | tr -d '\r')
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "vietqr-service"))' | tr -d '\r')
           test "$TAG_NAME" = "v$VERSION" || { echo "::error::Tag does not match Cargo.toml"; exit 1; }
 
       - name: Run native tests before packaging
         if: matrix.use_musl != true
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
       - name: Build release binary
-        run: cargo build --locked --release --target ${{ matrix.target }}
+        run: cargo build --locked -p vietqr-service --release --target ${{ matrix.target }}
 
       - name: Package Windows archive
         if: matrix.os == 'windows-latest'
@@ -109,6 +109,20 @@ jobs:
           cp "LICENSE" "dist/$PKG_NAME/"
           tar -czvf "$PKG_NAME.tar.gz" -C dist "$PKG_NAME"
           sha256sum "$PKG_NAME.tar.gz" > "$PKG_NAME.tar.gz.sha256"
+
+      - name: Package standalone Rust SDK
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version 1 | python -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "vietqr-core"))')
+          cargo package --locked -p vietqr-core
+          sdk="vietqr-core-$version"
+          stage=$(mktemp -d)
+          tar -xzf "target/package/$sdk.crate" -C "$stage"
+          archive="$sdk-rust-sdk.zip"
+          (cd "$stage" && zip -qr "$GITHUB_WORKSPACE/$archive" "$sdk")
+          sha256sum "$archive" > "$archive.sha256"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4

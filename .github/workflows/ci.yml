@@ -31,7 +31,7 @@ jobs:
         uses: swatinem/rust-cache@v2
 
       - name: Run cargo check
-        run: cargo check --locked --all-targets
+        run: cargo check --workspace --locked --all-targets
 
       - name: Run tests
-        run: cargo test --locked --verbose
+        run: cargo test --workspace --locked --verbose

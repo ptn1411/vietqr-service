@@ -1,0 +1,17 @@
+[package]
+name = "vietqr-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "VietQR transfer payloads and PNG images without a web server"
+repository = "https://github.com/ptn1411/vietqr-service"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1.0"
+flate2 = "1.0"
+qrcode = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+quircs = "0.10"

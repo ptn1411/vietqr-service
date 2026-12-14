@@ -1,5 +1,11 @@
 # VietQR Service & Web Studio (Rust Native)
 
+## Chon ban phu hop
+
+- **VietQR Service Full:** chay nhu ung dung doc lap, giu nguyen Web Studio, API, logo, mau in va Halftone. Xem cac goi Windows/Linux ben duoi.
+- **VietQR Core SDK (Rust):** nhung truc tiep vao du an Rust de tao chuoi VietQR va anh PNG den trang. Khong can chay server. Xem [huong dan cai va vi du](crates/vietqr-core/README.md).
+
+
 <p align="center">
   <a href="https://github.com/ptn1411/vietqr-service/releases"><img src="https://img.shields.io/github/v/release/ptn1411/vietqr-service?color=047857" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0284c7.svg" alt="License: MIT"></a>

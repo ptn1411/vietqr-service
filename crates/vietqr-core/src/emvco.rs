@@ -186,7 +186,8 @@ pub const VIETQR_BANKS: &[(&str, &str, &[&str])] = &[
     ("970467", "KEBHANAHN", &[]),
 ];
 
-pub(super) fn resolve_bank(code: &str) -> Option<(&'static str, &'static str)> {
+/// Return the bank BIN and canonical code for a supported code, BIN, or alias.
+pub fn resolve_bank(code: &str) -> Option<(&'static str, &'static str)> {
     let key = code.trim();
     VIETQR_BANKS.iter().find_map(|&(bin, canonical, aliases)| {
         (bin == key
